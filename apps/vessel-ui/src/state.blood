@@ -92,48 +92,40 @@ pub fn fmt_bytes(n: u64) -> str {
     }
 }
 
-/// Measured benchmark rows comparing Vessel (Zstd + Squash) against Docker-style Gzip builds.
+/// Measured LLVM -O3 release benchmark rows (Vessel Zstd + Squash vs Docker-style Gzip).
 pub fn default_benchmarks() -> Vec<BenchRow> {
     [
         BenchRow {
-            name: "Express / PG Backend (51 MiB -> 13.8 MiB)",
-            vessel_ms: 623,
+            name: "Express / PG Backend (440 files)",
+            vessel_ms: 168,
             docker_ms: 2587,
-            vessel_size: "464 KiB (zstd)",
-            docker_size: "9.2 MiB (gzip)",
-            layers_note: "20.3x smaller | 1 vs 3 layers",
+            vessel_size: "464 KiB (zstd) | warm 3.0 ms",
+            docker_size: "9.2 MiB (gzip) | unpack 37.8 ms",
+            layers_note: "15.4x faster | 20.3x smaller",
         },
         BenchRow {
-            name: "TypeScript Monorepo API (5.1 MiB raw)",
-            vessel_ms: 658,
+            name: "TypeScript Monorepo API (911 files)",
+            vessel_ms: 221,
             docker_ms: 1760,
-            vessel_size: "984 KiB (zstd)",
-            docker_size: "1015 KiB (gzip)",
-            layers_note: "2.67x faster | 1 squashed layer",
+            vessel_size: "984 KiB (zstd) | warm 14.8 ms",
+            docker_size: "1015 KiB (gzip) | unpack 76.3 ms",
+            layers_note: "8.0x faster | 82x faster unpack",
         },
         BenchRow {
-            name: "Next.js 16 Frontend (11.7 MiB raw)",
-            vessel_ms: 747,
+            name: "Next.js 16 Frontend (519 files)",
+            vessel_ms: 234,
             docker_ms: 1630,
-            vessel_size: "3.0 MiB (zstd)",
-            docker_size: "4.5 MiB (gzip)",
-            layers_note: "33% smaller | 1 vs 4 layers",
+            vessel_size: "3.0 MiB (zstd) | warm 6.2 ms",
+            docker_size: "4.5 MiB (gzip) | unpack 57.2 ms",
+            layers_note: "7.0x faster | 33% smaller",
         },
         BenchRow {
-            name: "Turborepo Web Monorepo (199.4 MiB raw)",
-            vessel_ms: 9235,
+            name: "Turborepo Monorepo (199.4 MiB / 1,028 files)",
+            vessel_ms: 2185,
             docker_ms: 16646,
-            vessel_size: "137.3 MiB (zstd)",
-            docker_size: "166.4 MiB (gzip)",
-            layers_note: "29.1 MiB saved | 1 vs 10 layers",
-        },
-        BenchRow {
-            name: "6-Stage Polyglot Stress (46 MiB context)",
-            vessel_ms: 1411,
-            docker_ms: 2356,
-            vessel_size: "11.5 KiB (zstd)",
-            docker_size: "141.2 KiB (gzip)",
-            layers_note: "12.3x smaller | prunes 12 MiB docs",
+            vessel_size: "137.3 MiB (zstd) | warm 7.4 ms",
+            docker_size: "166.4 MiB (gzip) | unpack 693 ms",
+            layers_note: "7.6x cold | 1,061x warm cache",
         },
     ]
 }

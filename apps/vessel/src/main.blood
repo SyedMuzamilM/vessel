@@ -2,7 +2,7 @@
 namespace vessel
 
 /// Dispatches Vessel CLI arguments (`args` does not include argv[0]).
-pub fn run_cli(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn run_cli(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if args.is_empty() {
         print_help()
         return 0
@@ -25,6 +25,8 @@ pub fn run_cli(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process
         cmd_analyze(rest)
     } else if cmd == "build" {
         cmd_build(root, rest)
+    } else if cmd == "bench" {
+        cmd_bench(root, rest)
     } else if cmd == "images" {
         cmd_images(root)
     } else if cmd == "inspect" {

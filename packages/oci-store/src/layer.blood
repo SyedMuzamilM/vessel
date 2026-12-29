@@ -1,8 +1,8 @@
-/// OCI layer compression (Gzip / Zstd) and rootfs unpacking with OCI whiteout support.
+/// High-speed OCI layer compression (Gzip / Zstd) and non-fsync streaming rootfs unpacking with whiteouts.
 namespace vessel.store
 
-/// Maximum uncompressed size allowed when extracting a single layer (256 MiB default cap).
-pub const DEFAULT_MAX_LAYER_BYTES: u64 = 268_435_456
+/// Maximum uncompressed size allowed when extracting a single layer (512 MiB cap).
+pub const DEFAULT_MAX_LAYER_BYTES: u64 = 536_870_912
 
 /// Errors returned by Vessel's OCI content store and layer extractor.
 @derive(Eq, Show)
@@ -28,9 +28,9 @@ pub struct LayerApplyStats {
 pub fn compress_layer(tar_bytes: [u8], codec: vessel.oci.LayerCompression) -> Vec<u8> {
     match codec {
         .None => {
-            let out: Vec<u8> = Vec.with_capacity(tar_bytes.len())
-            for b in tar_bytes { out.push(b) }
-            out
+            let b = std.bytes.Bytes.with_capacity(tar_bytes.len())
+            b.push_bytes(tar_bytes)
+            std.bytes.Bytes.into_vec(move b)
         },
         .Gzip => std.compress.gzip.compress(tar_bytes),
         .Zstd | .ZstdChunked => std.compress.zstd.compress(tar_bytes),
@@ -45,9 +45,9 @@ pub fn decompress_layer(
 ) -> Vec<u8> fails { StoreError } {
     match codec {
         .None => {
-            let out: Vec<u8> = Vec.with_capacity(raw.len())
-            for b in raw { out.push(b) }
-            out
+            let b = std.bytes.Bytes.with_capacity(raw.len())
+            b.push_bytes(raw)
+            std.bytes.Bytes.into_vec(move b)
         },
         .Gzip => {
             std.compress.gzip.decompress(raw, max_bytes) catch {
@@ -63,16 +63,14 @@ pub fn decompress_layer(
 }
 
 priv fn split_parent_base(path: str) -> (str, str) {
-    let parts = path.split("/")
-    if parts.len() <= 1 {
-        return ("", path.clone())
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
     }
-    let base = parts[parts.len() - 1].clone()
-    let parent_parts: Vec<str> = []
-    for i in 0..(parts.len() - 1) {
-        parent_parts.push(parts[i].clone())
+    match last_slash {
+        .Some(idx) => (path[0..idx].clone(), path[idx + 1..path.len()].clone()),
+        .None => ("", path.clone()),
     }
-    (std.text.join(parent_parts, "/"), base)
 }
 
 priv fn clear_directory_contents(dir: str) needs { std.sys.Fs } fails { StoreError } {
@@ -91,7 +89,18 @@ priv fn clear_directory_contents(dir: str) needs { std.sys.Fs } fails { StoreErr
     }
 }
 
-/// Applies an uncompressed OCI layer tarball onto `rootfs_dir`, honoring `.wh.*` and `.wh..wh..opq` whiteouts.
+priv fn write_file_direct(path: str, data: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed opening unpacked file: $path"),
+    }
+    let write_res = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close_quiet(move fd)
+    if write_res.is_err() {
+        fail StoreError.Io("failed writing unpacked file: $path")
+    }
+}
+
+/// Applies an uncompressed OCI layer tarball onto `rootfs_dir` with cached dir creation, direct non-fsync fd writes, and whiteouts.
 pub fn apply_layer_to_dir(tar_bytes: [u8], rootfs_dir: str) -> LayerApplyStats needs { std.sys.Fs } fails { StoreError } {
     let entries = decode_tar(tar_bytes) catch {
         std.Malformed { .. } => fail StoreError.Malformed("invalid tar archive in OCI layer"),
@@ -108,8 +117,9 @@ pub fn apply_layer_to_dir(tar_bytes: [u8], rootfs_dir: str) -> LayerApplyStats n
         opaque_dirs_cleared: 0,
     }
 
-    // Pass 1: apply OCI whiteouts before writing new entries in this layer (OCI spec requirement).
+    // Pass 1: apply OCI whiteouts before writing new entries in this layer.
     for entry in entries {
+        if !entry.path.contains(".wh.") { continue }
         let (parent, base) = split_parent_base(entry.path)
         if base == ".wh..wh..opq" {
             if parent.is_empty() {
@@ -129,28 +139,33 @@ pub fn apply_layer_to_dir(tar_bytes: [u8], rootfs_dir: str) -> LayerApplyStats n
         }
     }
 
-    // Pass 2: materialize directories, regular files, and symlinks.
+    // Pass 2: materialize directories, regular files (direct fd without per-file fsync), and symlinks.
+    let created_dirs: Set<str> = Set.new()
+    created_dirs.insert("")
+
     for entry in entries {
         let (parent, base) = split_parent_base(entry.path)
         if base.starts_with(".wh.") { continue }
         let full = std.path.join(rootfs_dir, entry.path)
-        if !parent.is_empty() {
+        if !created_dirs.contains(parent) {
             let pdir = std.path.join(rootfs_dir, parent)
             std.sys.Fs.make_dir_all(pdir) catch {
                 std.sys.IoError { .. } => fail StoreError.Io("failed creating parent dir: $pdir"),
             }
+            created_dirs.insert(parent)
         }
         match entry.kind {
             .Dir => {
-                std.sys.Fs.make_dir_all(full) catch {
-                    std.sys.IoError { .. } => fail StoreError.Io("failed creating dir: $full"),
+                if !created_dirs.contains(entry.path) {
+                    std.sys.Fs.make_dir_all(full) catch {
+                        std.sys.IoError { .. } => fail StoreError.Io("failed creating dir: $full"),
+                    }
+                    created_dirs.insert(entry.path.clone())
                 }
                 stats.dirs_created += 1
             },
             .File => {
-                std.sys.Fs.write(full, entry.data) catch {
-                    std.sys.IoError { .. } => fail StoreError.Io("failed writing file: $full"),
-                }
+                write_file_direct(full, entry.data)?
                 stats.files_written += 1
             },
             .Symlink => {

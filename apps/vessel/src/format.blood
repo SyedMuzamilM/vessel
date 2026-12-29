@@ -74,6 +74,7 @@ pub fn print_help() needs { std.sys.Stdio } {
     println("  init [--dockerfile]           Scaffold an optimized Vesselfile (or Dockerfile) + .vesselignore")
     println("  analyze [-f <file>]           Inspect multi-stage DAG, pruned stages, and size/security advice")
     println("  build [opts] [context]        Build an OCI image (-f, -t, --target, --zstd|--gzip, --squash, --no-cache)")
+    println("  bench [-f <file>] [context]   Benchmark cold build, warm stat-cached rebuild & direct-fd unpack")
     println("  images                        List locally stored OCI images")
     println("  inspect <image>               Inspect OCI manifest, config, and layer breakdown")
     println("  tag <src> <dst>               Create a new tag pointing at an existing local image")

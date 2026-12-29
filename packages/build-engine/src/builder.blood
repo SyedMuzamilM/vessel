@@ -203,6 +203,52 @@ pub fn build_image(
     }
     let media_type = vessel.oci.media_type_for_compression(codec)
 
+    // Load BLAKE3 build cache table ONCE into memory (zero per-step cache.json disk churn).
+    let cache_table = if opts.use_cache {
+        store.load_cache_table() catch {
+            e => fail BuildError.Store(e),
+        }
+    } else {
+        vessel.store.CacheTable {}
+    }
+    let cache_dirty = false
+
+    // Fast path: O(files) lstat-only fingerprint check (reads ZERO source file bytes on warm rebuilds!).
+    let build_stat_key: Option<str> = if opts.use_cache {
+        compute_build_stat_key(spec, plan, context_dir, rules, codec, squash)?
+    } else {
+        .None
+    }
+    if build_stat_key is .Some(bkey) {
+        if cache_table.entries.lookup(bkey) is .Some(meta_json) {
+            if (try std.json.decode<CachedBuildMeta>(meta_json)).ok() is .Some(meta) {
+                let manifest_ok = (try store.has_blob(meta.manifest_digest)).ok() == .Some(true)
+                if manifest_ok {
+                    if !opts.tag.is_empty() {
+                        if (try store.get_manifest(meta.manifest_digest)).ok() is .Some((_, m)) {
+                            let _ = store.put_manifest(opts.tag, m) catch {
+                                e => fail BuildError.Store(e),
+                            }
+                        }
+                    }
+                    return BuildResult {
+                        tag: opts.tag.clone(),
+                        manifest_digest: meta.manifest_digest,
+                        config_digest: meta.config_digest,
+                        layer_count: meta.layer_count,
+                        total_compressed_bytes: meta.total_compressed_bytes,
+                        total_uncompressed_bytes: meta.total_uncompressed_bytes,
+                        cache_hits: meta.step_count,
+                        cache_misses: 0,
+                        squashed: squash,
+                        stages_executed: plan.order,
+                        stages_pruned: plan.pruned_stages,
+                    }
+                }
+            }
+        }
+    }
+
     let stage_by_name: Map<str, Stage> = Map.new()
     for st in spec.stages {
         stage_by_name.insert(st.name.clone(), st.clone())
@@ -347,7 +393,7 @@ pub fn build_image(
 
                         let cached_desc: Option<vessel.oci.Descriptor> = .None
                         if opts.use_cache {
-                            if (try store.cache_get(step_key)).ok() is .Some(.Some(hit_digest)) {
+                            if cache_table.entries.lookup(step_key) is .Some(hit_digest) {
                                 if (try store.blob_size(hit_digest)).ok() is .Some(hit_len) {
                                     cache_hits += 1
                                     cached_desc = .Some(vessel.oci.Descriptor {
@@ -368,9 +414,8 @@ pub fn build_image(
                                 e => fail BuildError.Store(e),
                             }
                             if opts.use_cache {
-                                store.cache_put(step_key, desc.digest) catch {
-                                    e => fail BuildError.Store(e),
-                                }
+                                cache_table.entries.insert(step_key, desc.digest.clone())
+                                cache_dirty = true
                             }
                             snap.layer_descs.push(desc)
                         }
@@ -410,7 +455,7 @@ pub fn build_image(
         let squash_key = compute_step_cache_key("SQUASH:${media_type}", final_snap.cache_key, [])
         let squash_hit = false
         if opts.use_cache {
-            if (try store.cache_get(squash_key)).ok() is .Some(.Some(packed)) {
+            if cache_table.entries.lookup(squash_key) is .Some(packed) {
                 let parts = packed.split("|")
                 if parts.len() == 3 {
                     let s_digest = parts[0].clone()
@@ -434,7 +479,7 @@ pub fn build_image(
             }
         }
         if !squash_hit {
-            let entries: Vec<vessel.store.TarEntry> = []
+            let entries: Vec<vessel.store.TarEntry> = Vec.with_capacity(final_snap.files.len())
             for k in final_snap.files.keys_view() {
                 if final_snap.files.lookup(k) is .Some(data) {
                     entries.push(vessel.store.TarEntry.file(k, 0o644, move data))
@@ -449,9 +494,8 @@ pub fn build_image(
             }
             if opts.use_cache {
                 let packed = "${desc.digest}|${diff_id}|${total_uncompressed}"
-                store.cache_put(squash_key, packed) catch {
-                    e => fail BuildError.Store(e),
-                }
+                cache_table.entries.insert(squash_key, packed)
+                cache_dirty = true
             }
             out_layers.push(desc)
             final_snap.config.rootfs.diff_ids = [diff_id]
@@ -476,6 +520,26 @@ pub fn build_image(
     let layer_count = manifest.layers.len()
     let m_desc = store.put_manifest(opts.tag, manifest) catch {
         e => fail BuildError.Store(e),
+    }
+
+    if opts.use_cache {
+        if build_stat_key is .Some(bkey) {
+            let meta = CachedBuildMeta {
+                manifest_digest: m_desc.digest.clone(),
+                config_digest: cfg_desc.digest.clone(),
+                layer_count: layer_count,
+                total_compressed_bytes: total_compressed,
+                total_uncompressed_bytes: total_uncompressed,
+                step_count: cache_hits + cache_misses,
+            }
+            cache_table.entries.insert(bkey, std.json.encode(meta))
+            cache_dirty = true
+        }
+        if cache_dirty {
+            store.save_cache_table(cache_table) catch {
+                e => fail BuildError.Store(e),
+            }
+        }
     }
 
     BuildResult {

@@ -202,6 +202,16 @@ priv fn save_cache(s: Store, table: CacheTable) needs { std.sys.Fs } fails { Sto
     }
 }
 
+/// Loads the entire BLAKE3 build cache table once into memory for batched zero-IO lookups.
+pub fn Store.load_cache_table(s: Store) -> CacheTable needs { std.sys.Fs } fails { StoreError } {
+    load_cache(s)?
+}
+
+/// Atomically flushes an updated `CacheTable` once at the end of a build.
+pub fn Store.save_cache_table(s: Store, table: CacheTable) needs { std.sys.Fs } fails { StoreError } {
+    save_cache(s, table)?
+}
+
 /// Looks up a cached layer/manifest digest by BLAKE3 build-step key.
 pub fn Store.cache_get(s: Store, key: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
     let c = load_cache(s)?

@@ -1,0 +1,135 @@
+/// Stat-indexed BLAKE3 fingerprint cache for O(1)-I/O warm builds on POSIX filesystems.
+namespace vessel.build
+
+/// Cached full-build metadata stored under `"BSTAT:<blake3>"` in `cache.json`.
+@derive(std.Json, Eq, Show)
+pub struct CachedBuildMeta {
+    pub manifest_digest: str,
+    pub config_digest: str,
+    pub layer_count: u64,
+    pub total_compressed_bytes: u64,
+    pub total_uncompressed_bytes: u64,
+    pub step_count: u64,
+}
+
+priv fn hash_stat_tree(
+    root: str,
+    rel: str,
+    ignore_prefix: str,
+    rules: IgnoreRules,
+    mut h: std.hash.Blake3,
+    mut all_real_inodes: bool,
+) needs { std.sys.Fs } fails { BuildError } {
+    let cur = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(cur) catch {
+        std.sys.IoError { .. } => fail BuildError.Io("failed listing context dir for stat cache: $cur"),
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+
+    for name in names {
+        let child_rel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        let ignore_rel = if ignore_prefix.is_empty() { child_rel.clone() } else { "${ignore_prefix}/${child_rel}" }
+        if rules.is_ignored(ignore_rel) { continue }
+        let child_full = std.path.join(root, child_rel)
+        let st = std.sys.Fs.lstat(child_full) catch {
+            std.sys.IoError { .. } => fail BuildError.Io("failed lstat on: $child_full"),
+        }
+        if st.file_id().is_none() {
+            all_real_inodes = false
+        }
+        if st.kind is .Dir {
+            hash_stat_tree(root, child_rel, ignore_prefix, rules, mut h, mut all_real_inodes)?
+        } else if st.kind is .File {
+            let line = "${ignore_rel}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}\n"
+            h.update(std.bytes.of_str(line))
+        }
+    }
+}
+
+priv fn hash_copy_source_stats(
+    context_dir: str,
+    src_spec: str,
+    rules: IgnoreRules,
+    mut h: std.hash.Blake3,
+    mut all_real_inodes: bool,
+) needs { std.sys.Fs } fails { BuildError } {
+    if src_spec == "." || src_spec == "./" {
+        hash_stat_tree(context_dir, "", "", rules, mut h, mut all_real_inodes)?
+        return
+    }
+    let clean_src = vessel.store.sanitize_tar_path(src_spec) catch {
+        std.Malformed { .. } => return,
+    }
+    if clean_src.contains("*") || clean_src.contains("?") {
+        // Walk context root for glob pattern stat check
+        let entries = std.sys.Fs.list(context_dir) catch {
+            std.sys.IoError { .. } => return,
+        }
+        let names: Vec<str> = Vec.with_capacity(entries.len())
+        for e in entries { names.push(e.name.clone()) }
+        names.sort()
+        for name in names {
+            if !glob_match(clean_src, name) || rules.is_ignored(name) { continue }
+            let full = std.path.join(context_dir, name)
+            if (try std.sys.Fs.lstat(full)).ok() is .Some(st) {
+                if st.file_id().is_none() { all_real_inodes = false }
+                let line = "${name}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}\n"
+                h.update(std.bytes.of_str(line))
+            }
+        }
+        return
+    }
+    let full = std.path.join(context_dir, clean_src)
+    let st = std.sys.Fs.lstat(full) catch {
+        std.sys.IoError { .. } => return,
+    }
+    if st.file_id().is_none() { all_real_inodes = false }
+    if st.kind is .Dir {
+        hash_stat_tree(full, "", clean_src, rules, mut h, mut all_real_inodes)?
+    } else if st.kind is .File {
+        let line = "${clean_src}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}\n"
+        h.update(std.bytes.of_str(line))
+    }
+}
+
+/// Computes a fast `lstat`-only BLAKE3 build fingerprint covering the spec, DAG, options, and every COPY source's inode/mtime/size.
+/// Returns `None` on virtual filesystems (`MemFs`) where POSIX inodes are absent.
+pub fn compute_build_stat_key(
+    spec: BuildSpec,
+    plan: DagPlan,
+    context_dir: str,
+    rules: IgnoreRules,
+    codec: vessel.oci.LayerCompression,
+    squash: bool,
+) -> Option<str> needs { std.sys.Fs } fails { BuildError } {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("BSTAT:v1:${codec}:${squash}\n"))
+
+    let stage_by_name: Map<str, Stage> = Map.new()
+    for st in spec.stages {
+        stage_by_name.insert(st.name.clone(), st.clone())
+    }
+
+    let all_real_inodes = true
+    let saw_any_copy = false
+
+    for st_name in plan.order {
+        if stage_by_name.lookup(st_name) is .Some(st) {
+            h.update(std.bytes.of_str("STAGE:${st.name}:${st.base_image}\n"))
+            for instr in st.instructions {
+                h.update(std.bytes.of_str("I:${instr}\n"))
+                if instr is .Copy { from_stage: .None, src, .. } {
+                    saw_any_copy = true
+                    hash_copy_source_stats(context_dir, src, rules, mut h, mut all_real_inodes)?
+                }
+            }
+        }
+    }
+
+    if !saw_any_copy || !all_real_inodes {
+        return .None
+    }
+    .Some("BSTAT:${std.enc.hex_32(h.finish())}")
+}

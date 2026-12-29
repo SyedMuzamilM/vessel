@@ -1,0 +1,97 @@
+/// Built-in high-resolution benchmark command (`vessel bench [-f file] [context]`).
+namespace vessel
+
+priv fn fmt_us(ns: u64) -> str {
+    if ns >= 1_000_000_000 {
+        let s = ns / 1_000_000_000
+        let ms = (ns % 1_000_000_000) / 1_000_000
+        "${s}.${ms} s"
+    } else if ns >= 1_000_000 {
+        let ms = ns / 1_000_000
+        let tenths = (ns % 1_000_000) / 100_000
+        "${ms}.${tenths} ms"
+    } else {
+        "${ns / 1000} us"
+    }
+}
+
+/// Implements `vessel bench [-f file] [context]` — measures fresh cold build, warm stat-cached rebuild, and direct-fd unpack.
+pub fn cmd_bench(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let explicit = ""
+    let context_dir = "."
+    let i: u64 = 0
+    while i < args.len() {
+        if (args[i] == "-f" || args[i] == "--file") && i + 1 < args.len() {
+            explicit = args[i + 1].clone()
+            i += 2
+        } else if !args[i].starts_with("-") {
+            context_dir = args[i].clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let path = find_buildfile(context_dir, explicit) catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("error: no Vesselfile, Dockerfile, or Containerfile in '$context_dir'")
+            return 1
+        },
+    }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed reading $path"); return 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: $path is not UTF-8"); return 1 },
+    }
+    let spec = vessel.build.parse_buildfile(path, src) catch {
+        e => { std.sys.Stdio.eprintln("parse error: $e"); return 1 },
+    }
+
+    let bench_root = std.path.join(root, "bench-scratch")
+    std.sys.Fs.remove_tree(bench_root) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bench: warning clearing scratch dir"),
+    }
+    let store = vessel.store.Store.init(bench_root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+
+    let t0 = std.sys.Clock.now()
+    let cold = vessel.build.build_image(
+        store,
+        spec,
+        context_dir,
+        vessel.build.BuildOptions { tag: "bench:latest", use_cache: true },
+    ) catch {
+        e => { std.sys.Stdio.eprintln("cold build error: $e"); return 1 },
+    }
+    let cold_ns = std.sys.Clock.now() - t0
+
+    let t1 = std.sys.Clock.now()
+    let warm = vessel.build.build_image(
+        store,
+        spec,
+        context_dir,
+        vessel.build.BuildOptions { tag: "bench:latest", use_cache: true },
+    ) catch {
+        e => { std.sys.Stdio.eprintln("warm build error: $e"); return 1 },
+    }
+    let warm_ns = std.sys.Clock.now() - t1
+
+    let unp_dir = std.path.join(bench_root, "unpacked")
+    let t2 = std.sys.Clock.now()
+    let unp = store.unpack_image("bench:latest", unp_dir) catch {
+        e => { std.sys.Stdio.eprintln("unpack error: $e"); return 1 },
+    }
+    let unp_ns = std.sys.Clock.now() - t2
+    std.sys.Fs.remove_tree(bench_root) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bench: warning cleaning scratch dir"),
+    }
+
+    let speedup = if warm_ns > 0 { cold_ns / warm_ns } else { 1 }
+    println("Vessel Benchmark — $path (${spec.kind})")
+    println("  Layers:        ${cold.layer_count} (squashed: ${cold.squashed})")
+    println("  Payload:       ${format_bytes(cold.total_compressed_bytes)} compressed / ${format_bytes(cold.total_uncompressed_bytes)} raw (${unp.files_written} files)")
+    println("  Fresh Cold:    ${fmt_us(cold_ns)}")
+    println("  Warm Cached:   ${fmt_us(warm_ns)} (${warm.cache_hits} hits, ${speedup}x faster than cold)")
+    println("  Direct Unpack: ${fmt_us(unp_ns)} (${unp.files_written} files)")
+    0
+}
