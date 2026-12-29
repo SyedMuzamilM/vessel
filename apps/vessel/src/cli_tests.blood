@@ -1,0 +1,29 @@
+namespace vessel
+
+test "CLI runs end-to-end build, inspect, create, ps, rm, dedup, vm init, and prune on MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/proj/app")?
+        std.sys.write_text("/proj/app/hello.txt", "vessel-cli-ok")?
+        std.sys.write_text("/proj/Vesselfile", """
+vessel "1"
+compress zstd
+squash true
+stage runtime {
+    from "scratch"
+    copy "app" "/app"
+    entrypoint ["/app/hello.txt"]
+}
+""")?
+
+        assert run_cli("/store", ["build", "-t", "demo:1", "/proj"]) == 0
+        assert run_cli("/store", ["images"]) == 0
+        assert run_cli("/store", ["inspect", "demo:1"]) == 0
+        assert run_cli("/store", ["create", "--name", "box1", "--memory", "128m", "--cpu", "0.5", "demo:1"]) == 0
+        assert run_cli("/store", ["ps"]) == 0
+        assert std.sys.Fs.read_text("/store/containers/box1/rootfs/app/hello.txt")? == "vessel-cli-ok"
+        assert run_cli("/store", ["rm", "box1"]) == 0
+        assert run_cli("/store", ["dedup"]) == 0
+        assert run_cli("/store", ["vm", "init"]) == 0
+        assert run_cli("/store", ["prune"]) == 0
+    }
+}

@@ -1,0 +1,13 @@
+/// Vessel CLI binary: build, analyze, images, inspect, unpack, create, ps, rm, prune, dedup, vm, init.
+Package {
+    name: "vessel"
+    src: "src"
+    entry: "vessel.main"
+    deps: [
+        Dep { name: "vessel.oci", caps: [] }
+        Dep { name: "vessel.store", caps: [.Fs] }
+        Dep { name: "vessel.build", caps: [.Fs] }
+        Dep { name: "vessel.registry", caps: [.Fs] }
+        Dep { name: "vessel.runtime", caps: [.Fs] }
+    ]
+}

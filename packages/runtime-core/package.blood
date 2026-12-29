@@ -1,0 +1,10 @@
+/// Container lifecycle FSM, Linux seccomp-BPF bytecode generator, cgroups v2 layout, and macOS micro-VM config.
+Package {
+    name: "vessel.runtime"
+    src: "src"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "vessel.oci", caps: [] }
+        Dep { name: "vessel.store", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,593 @@
+/// Vessel CLI entry point (`vessel build|analyze|images|inspect|unpack|create|ps|rm|prune|dedup|vm|init`).
+namespace vessel
+
+pub const VESSEL_VERSION: str = "0.1.0"
+
+priv fn println(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${msg}\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("vessel: stdout write failed"),
+    }
+}
+
+priv fn default_store_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("VESSEL_ROOT") {
+        .Some(v) => if v.is_empty() { ".vessel-data" } else { v },
+        .None => ".vessel-data",
+    }
+}
+
+priv fn format_bytes(n: u64) -> str {
+    if n >= 1_048_576 {
+        let mb = n / 1_048_576
+        let tenths = ((n % 1_048_576) * 10) / 1_048_576
+        "${mb}.${tenths} MiB"
+    } else if n >= 1024 {
+        let kb = n / 1024
+        let tenths = ((n % 1024) * 10) / 1024
+        "${kb}.${tenths} KiB"
+    } else {
+        "${n} B"
+    }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    println("Vessel ${VESSEL_VERSION} — Pure-Blood OCI Container Engine & Build DAG")
+    println("")
+    println("USAGE:")
+    println("  vessel <command> [options]")
+    println("")
+    println("COMMANDS:")
+    println("  init [--dockerfile]          Scaffold an optimized Vesselfile (or Dockerfile) + .vesselignore")
+    println("  build [opts] [context]       Build an OCI image from Vesselfile or Dockerfile")
+    println("      -f <file>                Explicit buildfile path (auto-detects Vesselfile, Dockerfile, Containerfile)")
+    println("      -t <name:tag>            Tag for the built image (default: app:latest)")
+    println("      --target <stage>         Build only up to a named stage (prunes unused stages)")
+    println("      --zstd | --gzip          Override layer compression codec")
+    println("      --squash                 Collapse final stage into 1 minimal layer")
+    println("      --no-cache               Disable BLAKE3 build step cache")
+    println("  analyze [-f <file>]          Inspect multi-stage DAG, pruned stages, and size/security tips")
+    println("  images                       List locally stored OCI images")
+    println("  inspect <image>              Inspect OCI manifest, config, and layer breakdown")
+    println("  unpack <image> <dest-dir>    Unpack OCI image layers (with whiteouts) to a directory")
+    println("  create [opts] <image> [cmd]  Create an OCI container bundle (rootfs, config.json, seccomp.bpf)")
+    println("      --name <id>              Container ID (default: c-1)")
+    println("      --memory <size>          Memory cap, e.g. 256m, 1g")
+    println("      --cpu <cores>            CPU quota, e.g. 0.5, 2.0")
+    println("      --pids <n>               Max PIDs (default: 256)")
+    println("      --isolate container|vm   Select namespace container or micro-VM isolation")
+    println("  ps                           List local containers")
+    println("  rm [--force] <id>            Remove a container bundle")
+    println("  prune                        Mark-and-sweep GC reclaiming unused CAS blobs")
+    println("  dedup                        Run FastCDC content-defined chunking deduplication report")
+    println("  vm init | config             Initialize or show macOS Apple Silicon micro-VM config")
+    println("  version                      Print Vessel version")
+}
+
+priv fn find_buildfile(context_dir: str, explicit: str) -> str needs { std.sys.Fs } fails { std.NotFound } {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    let candidates: Vec<str> = ["Vesselfile", "Dockerfile", "Containerfile"]
+    for name in candidates {
+        let p = std.path.join(context_dir, name)
+        if (try std.sys.Fs.exists(p)).ok() == .Some(true) {
+            return p
+        }
+    }
+    fail std.NotFound {}
+}
+
+priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let want_docker = false
+    for a in args {
+        if a == "--dockerfile" { want_docker = true }
+    }
+    if want_docker {
+        let sample = """
+# syntax=docker/dockerfile:1
+FROM scratch AS runtime
+WORKDIR /app
+COPY . /app
+USER 65532:65532
+ENTRYPOINT ["/app/server"]
+"""
+        std.sys.write_text("Dockerfile", sample) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed writing Dockerfile")
+                return 1
+            },
+        }
+        println("Created optimized starter Dockerfile")
+    } else {
+        let sample = """
+# Vessel native buildfile — small, reproducible Zstd images by default
+vessel "1"
+compress zstd
+squash true
+isolate container
+limits memory=256m cpu=1.0 pids=128
+
+stage runtime {
+    from "scratch"
+    workdir "/app"
+    copy "." "/app"
+    env APP_ENV="production"
+    expose 8080
+    user "65532:65532"
+    entrypoint ["/app/server"]
+}
+"""
+        std.sys.write_text("Vesselfile", sample) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed writing Vesselfile")
+                return 1
+            },
+        }
+        println("Created optimized starter Vesselfile")
+    }
+
+    if (try std.sys.Fs.exists(".vesselignore")).ok() != .Some(true) {
+        std.sys.write_text(".vesselignore", ".git/\n.blood/\n.vessel-data/\ntarget/\n*.log\n.DS_Store\n") catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warning: failed creating .vesselignore")
+                return 0
+            },
+        }
+        println("Created .vesselignore")
+    }
+    0
+}
+
+priv fn cmd_analyze(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let explicit = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if (args[i] == "-f" || args[i] == "--file") && i + 1 < args.len() {
+            explicit = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let path = find_buildfile(".", explicit) catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("error: no Vesselfile, Dockerfile, or Containerfile found")
+            return 1
+        },
+    }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed reading $path")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: $path is not valid UTF-8")
+            return 1
+        },
+    }
+    let spec = vessel.build.parse_buildfile(path, src) catch {
+        e => {
+            std.sys.Stdio.eprintln("parse error: $e")
+            return 1
+        },
+    }
+    let dag = vessel.build.plan_dag(spec, "") catch {
+        e => {
+            std.sys.Stdio.eprintln("dag error: $e")
+            return 1
+        },
+    }
+    println("File:        $path (${spec.kind})")
+    println("Compression: ${spec.config.compression} | Squash: ${spec.config.squash} | Isolate: ${spec.config.isolation}")
+    println("DAG Order:   ${std.text.join(dag.order, " -> ")}")
+    if !dag.pruned_stages.is_empty() {
+        println("Pruned:      ${std.text.join(dag.pruned_stages, ", ")}")
+    }
+    let tips = vessel.build.analyze_spec(spec)
+    if tips.is_empty() {
+        println("Advice:      none — buildfile looks tight and clean!")
+    } else {
+        println("")
+        println("Optimization & Security Advice:")
+        for tip in tips {
+            println("  [${tip.severity}] (${tip.stage}): ${tip.message}")
+        }
+    }
+    0
+}
+
+priv fn cmd_build(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let explicit = ""
+    let tag = "app:latest"
+    let target = ""
+    let context_dir = "."
+    let use_cache = true
+    let override_squash: Option<bool> = .None
+    let override_comp: Option<vessel.oci.LayerCompression> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-f" || a == "--file") && i + 1 < args.len() {
+            explicit = args[i + 1].clone()
+            i += 2
+        } else if (a == "-t" || a == "--tag") && i + 1 < args.len() {
+            tag = args[i + 1].clone()
+            i += 2
+        } else if a == "--target" && i + 1 < args.len() {
+            target = args[i + 1].clone()
+            i += 2
+        } else if a == "--squash" {
+            override_squash = .Some(true)
+            i += 1
+        } else if a == "--zstd" {
+            override_comp = .Some(.Zstd)
+            i += 1
+        } else if a == "--gzip" {
+            override_comp = .Some(.Gzip)
+            i += 1
+        } else if a == "--no-cache" {
+            use_cache = false
+            i += 1
+        } else if !a.starts_with("-") {
+            context_dir = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let path = find_buildfile(context_dir, explicit) catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("error: no Vesselfile, Dockerfile, or Containerfile in '$context_dir'")
+            return 1
+        },
+    }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed reading $path")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: $path is not UTF-8")
+            return 1
+        },
+    }
+    let spec = vessel.build.parse_buildfile(path, src) catch {
+        e => {
+            std.sys.Stdio.eprintln("parse error: $e")
+            return 1
+        },
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => {
+            std.sys.Stdio.eprintln("store error: $e")
+            return 1
+        },
+    }
+    let res = vessel.build.build_image(
+        store,
+        spec,
+        context_dir,
+        vessel.build.BuildOptions {
+            tag: tag,
+            target_stage: target,
+            use_cache: use_cache,
+            override_squash: override_squash,
+            override_compression: override_comp,
+        },
+    ) catch {
+        e => {
+            std.sys.Stdio.eprintln("build error: $e")
+            return 1
+        },
+    }
+
+    println("Built ${res.tag} (${res.manifest_digest})")
+    println("  Stages:      ${std.text.join(res.stages_executed, " -> ")}")
+    if !res.stages_pruned.is_empty() {
+        println("  Pruned:      ${std.text.join(res.stages_pruned, ", ")}")
+    }
+    println("  Layers:      ${res.layer_count} (squashed: ${res.squashed})")
+    println("  Size:        ${format_bytes(res.total_compressed_bytes)} compressed / ${format_bytes(res.total_uncompressed_bytes)} raw")
+    println("  BLAKE3 Cache: ${res.cache_hits} hit(s), ${res.cache_misses} miss(es)")
+    0
+}
+
+priv fn cmd_images(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = vessel.store.Store.init(root) catch {
+        e => {
+            std.sys.Stdio.eprintln("store error: $e")
+            return 1
+        },
+    }
+    let tags = store.list_tags() catch {
+        e => {
+            std.sys.Stdio.eprintln("store error: $e")
+            return 1
+        },
+    }
+    if tags.is_empty() {
+        println("No local images. Run `vessel build -t myimg:v1 .` to build one.")
+        return 0
+    }
+    println("TAG                  DIGEST          LAYERS  SIZE")
+    for t in tags {
+        let short_d = if t.digest.len() >= 19 { t.digest[7..19].clone() } else { t.digest.clone() }
+        if (try store.get_manifest(t.digest)).ok() is .Some((_, m)) {
+            println("${t.tag}   ${short_d}    ${m.layers.len()}       ${format_bytes(m.total_layer_bytes())}")
+        } else {
+            println("${t.tag}   ${short_d}    ?       ?")
+        }
+    }
+    0
+}
+
+priv fn cmd_inspect(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel inspect <tag|digest>")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => {
+            std.sys.Stdio.eprintln("store error: $e")
+            return 1
+        },
+    }
+    let (digest, manifest) = store.get_manifest(args[0]) catch {
+        e => {
+            std.sys.Stdio.eprintln("inspect error: $e")
+            return 1
+        },
+    }
+    let cfg = store.get_config(manifest) catch {
+        e => {
+            std.sys.Stdio.eprintln("config error: $e")
+            return 1
+        },
+    }
+    println("Image:       ${args[0]}")
+    println("Digest:      $digest")
+    println("Platform:    ${cfg.os}/${cfg.architecture}")
+    println("Workdir:     ${cfg.config.working_dir}")
+    println("Entrypoint:  ${std.text.join(cfg.config.entrypoint, " ")}")
+    println("Cmd:         ${std.text.join(cfg.config.cmd, " ")}")
+    println("Total Size:  ${format_bytes(manifest.total_layer_bytes())} across ${manifest.layers.len()} layer(s)")
+    for i in 0..manifest.layers.len() {
+        let l = manifest.layers[i]
+        let codec = vessel.oci.compression_of_media_type(l.media_type)
+        println("  Layer $i: ${l.digest} (${format_bytes(l.size)}, ${codec})")
+    }
+    0
+}
+
+priv fn cmd_unpack(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: vessel unpack <image> <dest-dir>")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => {
+            std.sys.Stdio.eprintln("store error: $e")
+            return 1
+        },
+    }
+    let rep = store.unpack_image(args[0], args[1]) catch {
+        e => {
+            std.sys.Stdio.eprintln("unpack error: $e")
+            return 1
+        },
+    }
+    println("Unpacked ${args[0]} -> ${args[1]} (${rep.layers_applied} layers, ${rep.files_written} files, ${rep.whiteouts_applied} whiteouts)")
+    0
+}
+
+priv fn cmd_create(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let id = "c-1"
+    let limits = vessel.oci.ResourceLimits {}
+    let iso: vessel.oci.IsolationMode = .Container
+    let image = ""
+    let cmd_args: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--name" && i + 1 < args.len() {
+            id = args[i + 1].clone()
+            i += 2
+        } else if a == "--memory" && i + 1 < args.len() {
+            limits.memory_bytes = vessel.build.parse_byte_size(args[i + 1]) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("invalid --memory value")
+                    return 1
+                },
+            }
+            i += 2
+        } else if a == "--cpu" && i + 1 < args.len() {
+            limits.cpu_quota_us = vessel.build.parse_cpu_quota_us(args[i + 1]) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("invalid --cpu value")
+                    return 1
+                },
+            }
+            i += 2
+        } else if a == "--pids" && i + 1 < args.len() {
+            limits.pids_max = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid --pids"); return 1 },
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("overflow --pids"); return 1 },
+            }
+            i += 2
+        } else if a == "--isolate" && i + 1 < args.len() {
+            if args[i + 1] == "vm" { iso = .MicroVm } else { iso = .Container }
+            i += 2
+        } else if image.is_empty() {
+            image = a.clone()
+            i += 1
+        } else {
+            cmd_args.push(a.clone())
+            i += 1
+        }
+    }
+
+    if image.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel create [--name ID] [--memory 256m] [--cpu 1.0] [--isolate container|vm] <image> [cmd...]")
+        return 1
+    }
+
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let mgr = vessel.runtime.ContainerManager.init(root) catch {
+        e => { std.sys.Stdio.eprintln("runtime error: $e"); return 1 },
+    }
+    let rec = mgr.create(store, id, image, cmd_args, limits, iso, true) catch {
+        e => { std.sys.Stdio.eprintln("create error: $e"); return 1 },
+    }
+    println("Created container '${rec.id}' (${rec.isolation})")
+    println("  Bundle:  ${rec.bundle_dir}")
+    println("  Rootfs:  ${rec.rootfs_dir}")
+    println("  Config:  ${std.path.join(rec.bundle_dir, "config.json")}")
+    println("  Seccomp: ${std.path.join(rec.bundle_dir, "seccomp.bpf")}")
+    0
+}
+
+priv fn cmd_ps(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let mgr = vessel.runtime.ContainerManager.init(root) catch {
+        e => { std.sys.Stdio.eprintln("runtime error: $e"); return 1 },
+    }
+    let list = mgr.list() catch {
+        e => { std.sys.Stdio.eprintln("runtime error: $e"); return 1 },
+    }
+    if list.is_empty() {
+        println("No containers.")
+        return 0
+    }
+    println("ID      IMAGE          STATE     ISOLATION  MEM_LIMIT")
+    for c in list {
+        let mem = if c.limits.memory_bytes == 0 { "unlimited" } else { format_bytes(c.limits.memory_bytes) }
+        println("${c.id}    ${c.image}   ${c.state}   ${c.isolation}   ${mem}")
+    }
+    0
+}
+
+priv fn cmd_rm(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let force = false
+    let id = ""
+    for a in args {
+        if a == "-f" || a == "--force" { force = true } else { id = a.clone() }
+    }
+    if id.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel rm [--force] <id>")
+        return 1
+    }
+    let mgr = vessel.runtime.ContainerManager.init(root) catch {
+        e => { std.sys.Stdio.eprintln("runtime error: $e"); return 1 },
+    }
+    mgr.remove(id, force) catch {
+        e => { std.sys.Stdio.eprintln("rm error: $e"); return 1 },
+    }
+    println("Removed container '$id'")
+    0
+}
+
+priv fn cmd_prune(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let rep = store.gc() catch {
+        e => { std.sys.Stdio.eprintln("gc error: $e"); return 1 },
+    }
+    println("Pruned ${rep.blobs_removed} unreferenced blob(s), reclaimed ${format_bytes(rep.bytes_reclaimed)} (${rep.blobs_kept} kept)")
+    0
+}
+
+priv fn cmd_dedup(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let rep = store.analyze_dedup() catch {
+        e => { std.sys.Stdio.eprintln("dedup error: $e"); return 1 },
+    }
+    println("FastCDC Content-Defined Deduplication Report:")
+    println("  Total Raw Layer Bytes: ${format_bytes(rep.total_bytes)} (${rep.total_chunks} chunks)")
+    println("  Unique Chunk Bytes:    ${format_bytes(rep.unique_bytes)} (${rep.unique_chunks} chunks)")
+    println("  Dedup Savings:         ${rep.savings_percent()}%")
+    0
+}
+
+priv fn cmd_vm(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if args.is_empty() { "config" } else { args[0].clone() }
+    let cfg = vessel.runtime.MicroVmConfig.default_apple_silicon()
+    if sub == "init" {
+        let p = vessel.runtime.save_vm_config(root, cfg) catch {
+            e => { std.sys.Stdio.eprintln("vm init error: $e"); return 1 },
+        }
+        println("Initialized Apple Silicon micro-VM config at $p")
+        println("  Kernel cmdline: ${cfg.kernel_cmdline()}")
+        println("  Entitlements:   ${std.path.join(std.path.join(root, "vm"), "entitlements.plist")}")
+        return 0
+    }
+    println("Vessel Micro-VM (Apple Virtualization.framework):")
+    println("  CPUs:         ${cfg.cpus}")
+    println("  Memory cap:   ${cfg.memory_mib} MiB (virtio-balloon: ${cfg.balloon_enabled})")
+    println("  Kernel:       ${cfg.kernel_path}")
+    println("  Initramfs:    ${cfg.initrd_path}")
+    println("  Vsock port:   ${cfg.vsock_port}")
+    println("  Cmdline:      ${cfg.kernel_cmdline()}")
+    0
+}
+
+/// Dispatches Vessel CLI arguments (`args` does not include argv[0]).
+pub fn run_cli(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        print_help()
+        return 0
+    }
+    let cmd = args[0]
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_help()
+        0
+    } else if cmd == "-v" || cmd == "--version" || cmd == "version" {
+        println("vessel ${VESSEL_VERSION}")
+        0
+    } else if cmd == "init" {
+        cmd_init(rest)
+    } else if cmd == "analyze" {
+        cmd_analyze(rest)
+    } else if cmd == "build" {
+        cmd_build(root, rest)
+    } else if cmd == "images" {
+        cmd_images(root)
+    } else if cmd == "inspect" {
+        cmd_inspect(root, rest)
+    } else if cmd == "unpack" {
+        cmd_unpack(root, rest)
+    } else if cmd == "create" {
+        cmd_create(root, rest)
+    } else if cmd == "ps" {
+        cmd_ps(root)
+    } else if cmd == "rm" {
+        cmd_rm(root, rest)
+    } else if cmd == "prune" {
+        cmd_prune(root)
+    } else if cmd == "dedup" {
+        cmd_dedup(root)
+    } else if cmd == "vm" {
+        cmd_vm(root, rest)
+    } else {
+        std.sys.Stdio.eprintln("vessel: unknown command '$cmd' (run `vessel --help`)")
+        2
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let root = default_store_root()
+        let args = std.os.args()
+        run_cli(root, args)
+    }
+}

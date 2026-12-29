@@ -1,0 +1,41 @@
+/// Linux cgroups v2 hierarchy writer (`memory.max`, `cpu.max`, `pids.max`, `cgroup.procs`).
+namespace vessel.runtime
+
+/// Materializes cgroups v2 control files for container `id` under `cgroup_root` (e.g. `"/sys/fs/cgroup"`).
+pub fn apply_cgroup_v2(
+    cgroup_root: str,
+    id: str,
+    limits: vessel.oci.ResourceLimits,
+    pid: Option<u32>,
+) -> str needs { std.sys.Fs } fails { RuntimeError } {
+    let group_dir = std.path.join(std.path.join(cgroup_root, "vessel"), id)
+    std.sys.Fs.make_dir_all(group_dir) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed creating cgroup v2 dir: $group_dir"),
+    }
+
+    let mem_val = if limits.memory_bytes == 0 { "max\n" } else { "${limits.memory_bytes}\n" }
+    std.sys.write_text(std.path.join(group_dir, "memory.max"), mem_val) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing memory.max"),
+    }
+
+    let cpu_val = if limits.cpu_quota_us == 0 {
+        "max ${limits.cpu_period_us}\n"
+    } else {
+        "${limits.cpu_quota_us} ${limits.cpu_period_us}\n"
+    }
+    std.sys.write_text(std.path.join(group_dir, "cpu.max"), cpu_val) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing cpu.max"),
+    }
+
+    let pids_val = if limits.pids_max == 0 { "max\n" } else { "${limits.pids_max}\n" }
+    std.sys.write_text(std.path.join(group_dir, "pids.max"), pids_val) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing pids.max"),
+    }
+
+    if pid is .Some(p) {
+        std.sys.write_text(std.path.join(group_dir, "cgroup.procs"), "${p}\n") catch {
+            std.sys.IoError { .. } => fail RuntimeError.Io("failed writing cgroup.procs"),
+        }
+    }
+    group_dir
+}

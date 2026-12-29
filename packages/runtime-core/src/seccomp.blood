@@ -1,0 +1,138 @@
+/// Pure-Blood Linux cBPF (`struct sock_filter`) bytecode compiler for seccomp syscall filtering.
+namespace vessel.runtime
+
+/// Target Linux CPU architecture for syscall numbers and `AUDIT_ARCH_*` verification.
+@derive(Copy, Eq, Show)
+pub enum LinuxArch {
+    Arm64,
+    X86_64,
+}
+
+// Linux <linux/filter.h> & <linux/seccomp.h> constants
+pub const BPF_LD_W_ABS: u16 = 0x20
+pub const BPF_JMP_JEQ_K: u16 = 0x15
+pub const BPF_RET_K: u16 = 0x06
+
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000
+pub const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001 // SECCOMP_RET_ERRNO (0x00050000) | EPERM (1)
+pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000
+
+pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7
+pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e
+
+// Offsets inside Linux `struct seccomp_data`
+pub const SECCOMP_DATA_NR_OFFSET: u32 = 0
+pub const SECCOMP_DATA_ARCH_OFFSET: u32 = 4
+
+/// A single 8-byte Linux classic BPF instruction (`struct sock_filter`).
+@derive(Copy, Eq, Show)
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+/// Maps a Linux syscall name to its architecture-specific syscall number (`arm64` or `x86_64`).
+pub fn linux_syscall_nr(arch: LinuxArch, name: str) -> Option<u32> {
+    match arch {
+        .Arm64 => {
+            if name == "mount" { .Some(40) }
+            else if name == "umount2" { .Some(39) }
+            else if name == "pivot_root" { .Some(41) }
+            else if name == "unshare" { .Some(97) }
+            else if name == "kexec_load" { .Some(104) }
+            else if name == "init_module" { .Some(105) }
+            else if name == "delete_module" { .Some(106) }
+            else if name == "ptrace" { .Some(117) }
+            else if name == "reboot" { .Some(142) }
+            else if name == "swapon" { .Some(224) }
+            else if name == "swapoff" { .Some(225) }
+            else if name == "perf_event_open" { .Some(241) }
+            else if name == "open_by_handle_at" { .Some(265) }
+            else if name == "setns" { .Some(268) }
+            else if name == "finit_module" { .Some(273) }
+            else if name == "bpf" { .Some(280) }
+            else if name == "userfaultfd" { .Some(282) }
+            else if name == "kexec_file_load" { .Some(294) }
+            else if name == "io_uring_setup" { .Some(425) }
+            else { .None }
+        },
+        .X86_64 => {
+            if name == "ptrace" { .Some(101) }
+            else if name == "pivot_root" { .Some(155) }
+            else if name == "mount" { .Some(165) }
+            else if name == "umount2" { .Some(166) }
+            else if name == "swapon" { .Some(167) }
+            else if name == "swapoff" { .Some(168) }
+            else if name == "reboot" { .Some(169) }
+            else if name == "init_module" { .Some(175) }
+            else if name == "delete_module" { .Some(176) }
+            else if name == "kexec_load" { .Some(246) }
+            else if name == "unshare" { .Some(272) }
+            else if name == "perf_event_open" { .Some(298) }
+            else if name == "open_by_handle_at" { .Some(304) }
+            else if name == "setns" { .Some(308) }
+            else if name == "finit_module" { .Some(313) }
+            else if name == "kexec_file_load" { .Some(320) }
+            else if name == "bpf" { .Some(321) }
+            else if name == "userfaultfd" { .Some(323) }
+            else if name == "io_uring_setup" { .Some(425) }
+            else { .None }
+        },
+    }
+}
+
+/// Builds a classic BPF filter program that enforces architecture and rejects `blocked_syscalls` with `EPERM`.
+pub fn build_seccomp_program(arch: LinuxArch, blocked_syscalls: [str]) -> Vec<SockFilter> {
+    let nrs: Vec<u32> = []
+    for name in blocked_syscalls {
+        if linux_syscall_nr(arch, name) is .Some(nr) {
+            nrs.push(nr)
+        }
+    }
+
+    let audit_arch = match arch {
+        .Arm64 => AUDIT_ARCH_AARCH64,
+        .X86_64 => AUDIT_ARCH_X86_64,
+    }
+
+    let prog: Vec<SockFilter> = []
+    // 0: Load seccomp_data.arch
+    prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_ARCH_OFFSET })
+    // 1: If arch == expected, jump over KILL (jt = 1), else fall through to KILL (jf = 0)
+    prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: audit_arch })
+    // 2: Kill process on architecture mismatch (prevents compat-ABI syscall bypass)
+    prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS })
+    // 3: Load seccomp_data.nr
+    prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_NR_OFFSET })
+
+    // For each blocked syscall, jump directly to the EPERM return at the end if matched.
+    let count = nrs.len()
+    for i in 0..count {
+        let remaining = count - 1 - i
+        // Next instruction after the loop is ALLOW; the one after that is EPERM.
+        // Distance to EPERM = remaining + 1.
+        let jump_to_deny = (remaining + 1).to_u8()
+        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: jump_to_deny, jf: 0, k: nrs[i] })
+    }
+
+    // Default allow
+    prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW })
+    // Deny with EPERM
+    prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM })
+    prog
+}
+
+/// Serializes `build_seccomp_program` into little-endian `struct sock_filter[]` bytes ready for `prctl(PR_SET_SECCOMP)`.
+pub fn compile_seccomp_bpf(arch: LinuxArch, blocked_syscalls: [str]) -> Vec<u8> {
+    let prog = build_seccomp_program(arch, blocked_syscalls)
+    let buf = std.bytes.Bytes.with_capacity(prog.len() * 8)
+    for insn in prog {
+        buf.push_u16_le(insn.code)
+        buf.push_byte(insn.jt)
+        buf.push_byte(insn.jf)
+        buf.push_u32_le(insn.k)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}

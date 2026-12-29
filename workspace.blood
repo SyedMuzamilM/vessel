@@ -5,5 +5,7 @@ Workspace {
         "packages/oci-store",
         "packages/build-engine",
         "packages/oci-registry",
+        "packages/runtime-core",
+        "apps/vessel",
     ]
 }

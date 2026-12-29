@@ -1,0 +1,93 @@
+namespace vessel.runtime
+
+test "container FSM enforces valid lifecycle transitions and blocks illegal ones" {
+    assert can_transition(.Created, .Running)
+    assert can_transition(.Running, .Paused)
+    assert can_transition(.Paused, .Running)
+    assert can_transition(.Running, .Stopped)
+    assert can_transition(.Stopped, .Removed)
+
+    assert !can_transition(.Created, .Paused)
+    assert !can_transition(.Running, .Removed)
+    assert !can_transition(.Removed, .Running)
+}
+
+test "seccomp cBPF compiler emits valid arm64 and x86_64 sock_filter bytecode" {
+    let blocked: Vec<str> = ["mount", "kexec_load", "bpf", "io_uring_setup"]
+    let prog_arm = build_seccomp_program(.Arm64, blocked)
+    // 4 header instructions + 4 syscall checks + ALLOW + EPERM = 10 instructions (80 bytes)
+    assert prog_arm.len() == 10
+    assert prog_arm[0].code == BPF_LD_W_ABS
+    assert prog_arm[1].k == AUDIT_ARCH_AARCH64
+    assert prog_arm[4].k == 40 // arm64 mount
+    assert prog_arm[8].k == SECCOMP_RET_ALLOW
+    assert prog_arm[9].k == SECCOMP_RET_ERRNO_EPERM
+
+    let bytes = compile_seccomp_bpf(.Arm64, blocked)
+    assert bytes.len() == 80
+
+    let prog_x86 = build_seccomp_program(.X86_64, ["mount"])
+    assert prog_x86[1].k == AUDIT_ARCH_X86_64
+    assert prog_x86[4].k == 165 // x86_64 mount
+}
+
+test "cgroups v2 layout writes memory.max, cpu.max, pids.max, and cgroup.procs" {
+    provide { std.sys.MemFs } {
+        let limits = vessel.oci.ResourceLimits {
+            memory_bytes: 134_217_728,
+            cpu_quota_us: 50_000,
+            cpu_period_us: 100_000,
+            pids_max: 64,
+        }
+        let gdir = apply_cgroup_v2("/sys/fs/cgroup", "web-1", limits, .Some(4242))?
+        assert gdir == "/sys/fs/cgroup/vessel/web-1"
+        assert std.sys.Fs.read_text("/sys/fs/cgroup/vessel/web-1/memory.max")? == "134217728\n"
+        assert std.sys.Fs.read_text("/sys/fs/cgroup/vessel/web-1/cpu.max")? == "50000 100000\n"
+        assert std.sys.Fs.read_text("/sys/fs/cgroup/vessel/web-1/pids.max")? == "64\n"
+        assert std.sys.Fs.read_text("/sys/fs/cgroup/vessel/web-1/cgroup.procs")? == "4242\n"
+    }
+}
+
+test "container manager creates OCI bundle, protects running containers, and cleans up on rm" {
+    provide { std.sys.MemFs } {
+        let store = vessel.store.Store.init("/data")?
+        let tar_b = vessel.store.encode_tar([
+            vessel.store.TarEntry.file("bin/hello", 0o755, std.bytes.of_str("#!/bin/sh\necho hi\n")),
+        ])
+        let l_desc = store.put_blob(vessel.oci.OCI_LAYER_TAR_ZSTD, vessel.store.compress_layer(tar_b, .Zstd))?
+        let cfg = vessel.oci.ImageConfig {
+            config: vessel.oci.ContainerConfig { cmd: ["/bin/hello"] },
+            rootfs: vessel.oci.RootFs { diff_ids: [vessel.oci.Digest.sha256(tar_b).to_string()] },
+        }
+        let c_desc = store.put_blob(vessel.oci.OCI_IMAGE_CONFIG, std.bytes.of_str(cfg.encode_json()))?
+        let _ = store.put_manifest("hello:v1", vessel.oci.ImageManifest { config: c_desc, layers: [l_desc] })?
+
+        let mgr = ContainerManager.init("/data")?
+        let rec = mgr.create(store, "c1", "hello:v1", [], vessel.oci.ResourceLimits {}, .Container, true)?
+        assert rec.state == .Created
+        assert std.sys.Fs.exists("/data/containers/c1/config.json")?
+        assert std.sys.Fs.exists("/data/containers/c1/seccomp.bpf")?
+        assert std.sys.Fs.read_text("/data/containers/c1/rootfs/bin/hello")? == "#!/bin/sh\necho hi\n"
+
+        let running = mgr.mark_running("c1", 9001)?
+        assert running.state == .Running
+        // Cannot remove while running without --force
+        assert (try mgr.remove("c1", false)).is_err()
+
+        let stopped = mgr.mark_stopped("c1", 0)?
+        assert stopped.state == .Stopped
+        mgr.remove("c1", false)?
+        assert mgr.list()?.is_empty()
+    }
+}
+
+test "micro-VM config validates and persists macOS virtualization entitlements" {
+    provide { std.sys.MemFs } {
+        let cfg = MicroVmConfig.default_apple_silicon()
+        assert cfg.kernel_cmdline().contains("init=/vessel-init")
+        let path = save_vm_config("/data", cfg)?
+        assert path == "/data/vm/config.json"
+        let ent = std.sys.Fs.read_text("/data/vm/entitlements.plist")?
+        assert ent.contains("com.apple.security.virtualization")
+    }
+}

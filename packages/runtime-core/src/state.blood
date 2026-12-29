@@ -1,0 +1,228 @@
+/// Container lifecycle state machine, OCI bundle manager, and persisted container registry.
+namespace vessel.runtime
+
+/// Strictly validated container lifecycle states.
+@derive(std.Json, Copy, Eq, Show)
+pub enum ContainerState {
+    Created,
+    Running,
+    Paused,
+    Stopped,
+    Removed,
+}
+
+/// Errors returned by Vessel's container runtime manager.
+@derive(Eq, Show)
+pub enum RuntimeError {
+    InvalidTransition { from: ContainerState, to: ContainerState },
+    NotFound(str),
+    AlreadyExists(str),
+    StillRunning(str),
+    Store(vessel.store.StoreError),
+    Io(str),
+    Malformed(str),
+}
+
+/// Persisted container state record (`<root>/containers/<id>/state.json`).
+@derive(std.Json, Eq, Show)
+pub struct ContainerRecord {
+    pub id: str,
+    pub image: str,
+    pub image_digest: str,
+    pub state: ContainerState,
+    pub isolation: vessel.oci.IsolationMode,
+    pub bundle_dir: str,
+    pub rootfs_dir: str,
+    pub limits: vessel.oci.ResourceLimits,
+    pub pid: Option<u32> = .None,
+    pub exit_code: Option<i32> = .None,
+}
+
+/// Checks whether transitioning a container from `from` to `to` is valid.
+pub fn can_transition(from: ContainerState, to: ContainerState) -> bool {
+    match (from, to) {
+        (.Created, .Running) => true,
+        (.Created, .Removed) => true,
+        (.Running, .Paused) => true,
+        (.Running, .Stopped) => true,
+        (.Paused, .Running) => true,
+        (.Paused, .Stopped) => true,
+        (.Stopped, .Running) => true,
+        (.Stopped, .Removed) => true,
+        _ => false,
+    }
+}
+
+/// Applies a validated state transition to `rec`.
+pub fn ContainerRecord.transition(mut rec: ContainerRecord, next: ContainerState) fails { RuntimeError } {
+    if !can_transition(rec.state, next) {
+        fail RuntimeError.InvalidTransition { from: rec.state, to: next }
+    }
+    rec.state = next
+}
+
+/// Local container manager storing bundles under `<root>/containers/<id>/`.
+@derive(Eq, Show)
+pub struct ContainerManager {
+    pub root: str,
+}
+
+priv fn containers_dir(mgr: ContainerManager) -> str {
+    std.path.join(mgr.root, "containers")
+}
+
+priv fn bundle_dir_of(mgr: ContainerManager, id: str) -> str {
+    std.path.join(containers_dir(mgr), id)
+}
+
+priv fn state_file_of(mgr: ContainerManager, id: str) -> str {
+    std.path.join(bundle_dir_of(mgr, id), "state.json")
+}
+
+/// Initializes container management directories under `root`.
+pub fn ContainerManager.init(root: str) -> ContainerManager needs { std.sys.Fs } fails { RuntimeError } {
+    let mgr = ContainerManager { root: root.clone() }
+    std.sys.Fs.make_dir_all(containers_dir(mgr)) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed creating containers dir"),
+    }
+    mgr
+}
+
+priv fn save_record(mgr: ContainerManager, rec: ContainerRecord) needs { std.sys.Fs } fails { RuntimeError } {
+    let json = std.json.encode(rec)
+    std.sys.Fs.write_atomic(state_file_of(mgr, rec.id), std.bytes.of_str(json)) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed saving container state for ${rec.id}"),
+    }
+}
+
+/// Loads a container record by `id`.
+pub fn ContainerManager.get(mgr: ContainerManager, id: str) -> ContainerRecord needs { std.sys.Fs } fails { RuntimeError } {
+    let path = state_file_of(mgr, id)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail RuntimeError.NotFound("container not found: $id"),
+        std.Malformed { .. } => fail RuntimeError.Malformed("container state is not UTF-8"),
+    }
+    std.json.decode<ContainerRecord>(text) catch {
+        std.json.Bad { .. } => fail RuntimeError.Malformed("container state is invalid JSON"),
+    }
+}
+
+/// Creates a full OCI container bundle (`rootfs/`, `config.json`, `seccomp.bpf`, `state.json`) from a local image.
+pub fn ContainerManager.create(
+    mgr: ContainerManager,
+    store: vessel.store.Store,
+    id: str,
+    image_ref: str,
+    override_cmd: [str],
+    limits: vessel.oci.ResourceLimits,
+    isolation: vessel.oci.IsolationMode,
+    rootless: bool,
+) -> ContainerRecord needs { std.sys.Fs } fails { RuntimeError } {
+    let bdir = bundle_dir_of(mgr, id)
+    let exists = std.sys.Fs.exists(bdir) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed checking container dir"),
+    }
+    if exists {
+        fail RuntimeError.AlreadyExists("container already exists: $id")
+    }
+
+    let (m_digest, manifest) = store.get_manifest(image_ref) catch {
+        e => fail RuntimeError.Store(e),
+    }
+    let img_cfg = store.get_config(manifest) catch {
+        e => fail RuntimeError.Store(e),
+    }
+
+    let rootfs = std.path.join(bdir, "rootfs")
+    let _ = store.unpack_image(m_digest, rootfs) catch {
+        e => fail RuntimeError.Store(e),
+    }
+
+    // Write OCI Runtime Spec config.json
+    let rt_cfg = vessel.oci.RuntimeConfig.from_image(
+        id,
+        img_cfg,
+        rootfs,
+        override_cmd,
+        limits,
+        isolation,
+        rootless,
+    )
+    let cfg_path = std.path.join(bdir, "config.json")
+    std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(rt_cfg.encode_json())) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing config.json"),
+    }
+
+    // Compile and persist default Linux seccomp-BPF filter program alongside the bundle
+    let bpf_bytes = compile_seccomp_bpf(.Arm64, rt_cfg.linux.seccomp_blocked_syscalls)
+    let bpf_path = std.path.join(bdir, "seccomp.bpf")
+    std.sys.Fs.write_atomic(bpf_path, bpf_bytes) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing seccomp.bpf"),
+    }
+
+    let rec = ContainerRecord {
+        id: id.clone(),
+        image: image_ref.clone(),
+        image_digest: m_digest,
+        state: .Created,
+        isolation: isolation,
+        bundle_dir: bdir,
+        rootfs_dir: rootfs,
+        limits: limits,
+    }
+    save_record(mgr, rec)?
+    rec
+}
+
+/// Marks a container as running with its supervisor `pid`.
+pub fn ContainerManager.mark_running(mgr: ContainerManager, id: str, pid: u32) -> ContainerRecord needs { std.sys.Fs } fails { RuntimeError } {
+    let rec = mgr.get(id)?
+    rec.transition(.Running)?
+    rec.pid = .Some(pid)
+    rec.exit_code = .None
+    save_record(mgr, rec)?
+    rec
+}
+
+/// Marks a container as stopped with its process `exit_code`.
+pub fn ContainerManager.mark_stopped(mgr: ContainerManager, id: str, exit_code: i32) -> ContainerRecord needs { std.sys.Fs } fails { RuntimeError } {
+    let rec = mgr.get(id)?
+    rec.transition(.Stopped)?
+    rec.pid = .None
+    rec.exit_code = .Some(exit_code)
+    save_record(mgr, rec)?
+    rec
+}
+
+/// Lists all container records sorted by ID.
+pub fn ContainerManager.list(mgr: ContainerManager) -> Vec<ContainerRecord> needs { std.sys.Fs } fails { RuntimeError } {
+    let cdir = containers_dir(mgr)
+    let exists = std.sys.Fs.exists(cdir) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed checking containers dir"),
+    }
+    if !exists { return [] }
+    let entries = std.sys.Fs.list(cdir) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed listing containers dir"),
+    }
+    let out: Vec<ContainerRecord> = []
+    for e in entries {
+        if (try mgr.get(e.name)).ok() is .Some(rec) {
+            out.push(rec)
+        }
+    }
+    out.sort_by { a, b =>
+        if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// Removes a container bundle from disk (refuses running containers unless `force` is true).
+pub fn ContainerManager.remove(mgr: ContainerManager, id: str, force: bool) needs { std.sys.Fs } fails { RuntimeError } {
+    let rec = mgr.get(id)?
+    if (rec.state == .Running || rec.state == .Paused) && !force {
+        fail RuntimeError.StillRunning("container '$id' is still active; stop it or pass --force")
+    }
+    std.sys.Fs.remove_tree(bundle_dir_of(mgr, id)) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed removing container bundle: $id"),
+    }
+}

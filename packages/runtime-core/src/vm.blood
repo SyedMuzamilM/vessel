@@ -1,0 +1,101 @@
+/// Apple Silicon (`Virtualization.framework`) lightweight Linux micro-VM configuration & entitlements.
+namespace vessel.runtime
+
+/// Host-to-guest VirtioFS shared directory mapping.
+@derive(std.Json, Eq, Show)
+pub struct VirtioFsMount {
+    pub tag: str,
+    pub host_path: str,
+    pub readonly: bool = false,
+}
+
+/// Configuration for Vessel's minimal Linux micro-VM on macOS Apple Silicon.
+@derive(std.Json, Eq, Show)
+pub struct MicroVmConfig {
+    pub name: str = "vessel-default",
+    pub cpus: u32 = 2,
+    /// Dynamic upper memory ceiling in MiB (unused RAM is reclaimed via `virtio-balloon`).
+    pub memory_mib: u64 = 1024,
+    pub balloon_enabled: bool = true,
+    /// Direct-boot stripped ARM64 Linux kernel (`Image`, ~5 MB; skips BIOS/UEFI/GRUB).
+    pub kernel_path: str = "vm/Image",
+    /// Tiny static initramfs carrying only Blood `vessel-init` as PID 1 (zero systemd).
+    pub initrd_path: str = "vm/initramfs.cpio.zst",
+    /// Sparse raw disk image storing the guest CAS & OverlayFS workdir.
+    pub disk_path: str = ".vessel-data/vm/disk.raw",
+    pub disk_size_gib: u64 = 32,
+    /// Virtio-vsock control port for zero-TCP host<->guest RPC.
+    pub vsock_port: u32 = 7777,
+    pub virtiofs_mounts: Vec<VirtioFsMount> = [],
+}
+
+/// Returns the default fast-boot micro-VM configuration.
+pub fn MicroVmConfig.default_apple_silicon() -> MicroVmConfig {
+    MicroVmConfig {
+        name: "vessel-default",
+        cpus: 2,
+        memory_mib: 1024,
+        balloon_enabled: true,
+        kernel_path: "vm/Image",
+        initrd_path: "vm/initramfs.cpio.zst",
+        disk_path: ".vessel-data/vm/disk.raw",
+        disk_size_gib: 32,
+        vsock_port: 7777,
+        virtiofs_mounts: [
+            VirtioFsMount { tag: "vessel-workspace", host_path: ".", readonly: false },
+        ],
+    }
+}
+
+/// Builds the minimal Linux kernel command line for sub-300ms direct boot into `vessel-init`.
+pub fn MicroVmConfig.kernel_cmdline(cfg: MicroVmConfig) -> str {
+    "console=hvc0 quiet init=/vessel-init vessel.vsock_port=${cfg.vsock_port} cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1"
+}
+
+/// Validates micro-VM resource parameters before invoking Apple's `Virtualization.framework`.
+pub fn MicroVmConfig.validate(cfg: MicroVmConfig) fails { RuntimeError } {
+    if cfg.cpus == 0 || cfg.cpus > 64 {
+        fail RuntimeError.Malformed("micro-VM cpus must be between 1 and 64")
+    }
+    if cfg.memory_mib < 64 {
+        fail RuntimeError.Malformed("micro-VM memory_mib must be at least 64 MiB")
+    }
+    if cfg.kernel_path.is_empty() {
+        fail RuntimeError.Malformed("micro-VM kernel_path cannot be empty")
+    }
+    if cfg.vsock_port == 0 {
+        fail RuntimeError.Malformed("micro-VM vsock_port must be non-zero")
+    }
+}
+
+/// Generates the macOS code-signing entitlements plist required for `Virtualization.framework`.
+pub fn macos_virtualization_entitlements() -> str {
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.virtualization</key>
+    <true/>
+</dict>
+</plist>
+"""
+}
+
+/// Persists `cfg` and the macOS entitlements plist under `<root>/vm/`.
+pub fn save_vm_config(root: str, cfg: MicroVmConfig) -> str needs { std.sys.Fs } fails { RuntimeError } {
+    cfg.validate()?
+    let vm_dir = std.path.join(root, "vm")
+    std.sys.Fs.make_dir_all(vm_dir) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed creating vm dir"),
+    }
+    let cfg_path = std.path.join(vm_dir, "config.json")
+    std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(std.json.encode(cfg))) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing vm config.json"),
+    }
+    let ent_path = std.path.join(vm_dir, "entitlements.plist")
+    std.sys.Fs.write_atomic(ent_path, std.bytes.of_str(macos_virtualization_entitlements())) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing vm entitlements.plist"),
+    }
+    cfg_path
+}
