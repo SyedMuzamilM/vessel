@@ -2,5 +2,6 @@
 Workspace {
     members: [
         "packages/oci-spec",
+        "packages/oci-store",
     ]
 }

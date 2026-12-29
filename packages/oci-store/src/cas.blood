@@ -1,0 +1,374 @@
+/// OCI Content-Addressable Store (`blobs/sha256/...`), tag registry, build cache, and mark-and-sweep GC.
+namespace vessel.store
+
+/// Local OCI Content-Addressable Store rooted at `root`.
+@derive(Eq, Show)
+pub struct Store {
+    pub root: str,
+}
+
+/// Tag-to-manifest mapping persisted in `<root>/refs.json`.
+@derive(std.Json, Eq, Show)
+pub struct RefTable {
+    pub tags: Map<str, str> = Map.new(),
+}
+
+/// BLAKE3 build-cache table persisted in `<root>/cache.json`.
+@derive(std.Json, Eq, Show)
+pub struct CacheTable {
+    pub entries: Map<str, str> = Map.new(),
+}
+
+/// Summary of a tagged image stored locally.
+@derive(Eq, Show)
+pub struct TagEntry {
+    pub tag: str,
+    pub digest: str,
+}
+
+/// Report returned by `Store.unpack_image`.
+@derive(Eq, Show, Copy)
+pub struct UnpackReport {
+    pub layers_applied: u64,
+    pub files_written: u64,
+    pub dirs_created: u64,
+    pub symlinks_created: u64,
+    pub whiteouts_applied: u64,
+    pub opaque_dirs_cleared: u64,
+}
+
+/// Report returned by mark-and-sweep `Store.gc`.
+@derive(Eq, Show, Copy)
+pub struct GcReport {
+    pub blobs_kept: u64,
+    pub blobs_removed: u64,
+    pub bytes_reclaimed: u64,
+}
+
+priv fn blobs_dir(s: Store) -> str {
+    std.path.join(std.path.join(s.root, "blobs"), "sha256")
+}
+
+priv fn refs_path(s: Store) -> str {
+    std.path.join(s.root, "refs.json")
+}
+
+priv fn cache_path(s: Store) -> str {
+    std.path.join(s.root, "cache.json")
+}
+
+priv fn blob_path_for(s: Store, digest_str: str) -> str fails { StoreError } {
+    let d = vessel.oci.Digest.parse(digest_str) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("invalid digest: $digest_str"),
+    }
+    if d.algo != .Sha256 {
+        fail StoreError.Malformed("CAS blob store requires sha256 digest: $digest_str")
+    }
+    std.path.join(blobs_dir(s), d.hex)
+}
+
+/// Initializes an OCI-compliant store directory at `root`.
+pub fn Store.init(root: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let s = Store { root: root.clone() }
+    std.sys.Fs.make_dir_all(blobs_dir(s)) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed creating store dirs at $root"),
+    }
+    let layout_file = std.path.join(root, "oci-layout")
+    let has_layout = std.sys.Fs.exists(layout_file) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed checking oci-layout"),
+    }
+    if !has_layout {
+        std.sys.write_text(layout_file, r#"{"imageLayoutVersion":"1.0.0"}"#) catch {
+            std.sys.IoError { .. } => fail StoreError.Io("failed writing oci-layout"),
+        }
+    }
+    s
+}
+
+/// Stores `bytes` under its SHA-256 digest and returns an OCI `Descriptor`.
+pub fn Store.put_blob(s: Store, media_type: str, bytes: [u8]) -> vessel.oci.Descriptor needs { std.sys.Fs } fails { StoreError } {
+    let digest = vessel.oci.Digest.sha256(bytes)
+    let digest_str = digest.to_string()
+    let path = std.path.join(blobs_dir(s), digest.hex)
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed checking blob: $path"),
+    }
+    if !exists {
+        std.sys.Fs.write_atomic(path, bytes) catch {
+            std.sys.IoError { .. } => fail StoreError.Io("failed writing blob: $path"),
+        }
+    }
+    vessel.oci.Descriptor {
+        media_type: media_type.clone(),
+        digest: digest_str,
+        size: bytes.len(),
+    }
+}
+
+/// Verifies `bytes` matches `expected_digest` before atomically committing it to the CAS.
+pub fn Store.put_blob_verified(s: Store, expected_digest: str, bytes: [u8]) -> vessel.oci.Digest needs { std.sys.Fs } fails { StoreError } {
+    let expected = vessel.oci.Digest.parse(expected_digest) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("invalid expected digest: $expected_digest"),
+    }
+    let actual = vessel.oci.Digest.sha256(bytes)
+    if actual.hex != expected.hex {
+        fail StoreError.DigestMismatch { expected: expected.to_string(), actual: actual.to_string() }
+    }
+    let path = std.path.join(blobs_dir(s), actual.hex)
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed writing verified blob: $path"),
+    }
+    actual
+}
+
+/// Returns whether a blob with `digest_str` exists in the CAS.
+pub fn Store.has_blob(s: Store, digest_str: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let path = blob_path_for(s, digest_str)?
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed checking blob: $path"),
+    }
+}
+
+/// Reads and integrity-verifies a blob from the CAS.
+pub fn Store.get_blob(s: Store, digest_str: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let expected = vessel.oci.Digest.parse(digest_str) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("invalid digest: $digest_str"),
+    }
+    let path = std.path.join(blobs_dir(s), expected.hex)
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail StoreError.NotFound("blob not found: $digest_str"),
+    }
+    let actual = vessel.oci.Digest.sha256(data)
+    if actual.hex != expected.hex {
+        fail StoreError.DigestMismatch { expected: expected.to_string(), actual: actual.to_string() }
+    }
+    data
+}
+
+priv fn load_refs(s: Store) -> RefTable needs { std.sys.Fs } fails { StoreError } {
+    let p = refs_path(s)
+    let exists = std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed checking refs.json"),
+    }
+    if !exists {
+        return RefTable {}
+    }
+    let text = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed reading refs.json"),
+        std.Malformed { .. } => fail StoreError.Malformed("refs.json is not valid UTF-8"),
+    }
+    std.json.decode<RefTable>(text) catch {
+        std.json.Bad { .. } => fail StoreError.Malformed("refs.json is invalid JSON"),
+    }
+}
+
+priv fn save_refs(s: Store, table: RefTable) needs { std.sys.Fs } fails { StoreError } {
+    let json = std.json.encode(table)
+    std.sys.Fs.write_atomic(refs_path(s), std.bytes.of_str(json)) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed saving refs.json"),
+    }
+}
+
+priv fn load_cache(s: Store) -> CacheTable needs { std.sys.Fs } fails { StoreError } {
+    let p = cache_path(s)
+    let exists = std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed checking cache.json"),
+    }
+    if !exists {
+        return CacheTable {}
+    }
+    let text = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed reading cache.json"),
+        std.Malformed { .. } => fail StoreError.Malformed("cache.json is not valid UTF-8"),
+    }
+    std.json.decode<CacheTable>(text) catch {
+        std.json.Bad { .. } => fail StoreError.Malformed("cache.json is invalid JSON"),
+    }
+}
+
+priv fn save_cache(s: Store, table: CacheTable) needs { std.sys.Fs } fails { StoreError } {
+    let json = std.json.encode(table)
+    std.sys.Fs.write_atomic(cache_path(s), std.bytes.of_str(json)) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed saving cache.json"),
+    }
+}
+
+/// Looks up a cached layer/manifest digest by BLAKE3 build-step key.
+pub fn Store.cache_get(s: Store, key: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let c = load_cache(s)?
+    c.entries.lookup(key)
+}
+
+/// Records a BLAKE3 build-step cache key -> digest mapping.
+pub fn Store.cache_put(s: Store, key: str, digest: str) needs { std.sys.Fs } fails { StoreError } {
+    let c = load_cache(s)?
+    c.entries.insert(key.clone(), digest.clone())
+    save_cache(s, c)?
+}
+
+/// Stores an OCI Image Manifest in the CAS and binds `tag` (if non-empty) to its digest.
+pub fn Store.put_manifest(
+    s: Store,
+    tag: str,
+    manifest: vessel.oci.ImageManifest,
+) -> vessel.oci.Descriptor needs { std.sys.Fs } fails { StoreError } {
+    let json = manifest.encode_json()
+    let desc = s.put_blob(manifest.media_type, std.bytes.of_str(json))?
+    if !tag.is_empty() {
+        let refs = load_refs(s)?
+        refs.tags.insert(tag.clone(), desc.digest.clone())
+        save_refs(s, refs)?
+    }
+    desc
+}
+
+/// Resolves a tag or `sha256:...` digest to `(manifest_digest, ImageManifest)`.
+pub fn Store.get_manifest(s: Store, tag_or_digest: str) -> (str, vessel.oci.ImageManifest) needs { std.sys.Fs } fails { StoreError } {
+    let digest = if tag_or_digest.starts_with("sha256:") {
+        tag_or_digest.clone()
+    } else {
+        let refs = load_refs(s)?
+        match refs.tags.lookup(tag_or_digest) {
+            .Some(d) => d,
+            .None => fail StoreError.NotFound("image tag not found: $tag_or_digest"),
+        }
+    }
+    let raw = s.get_blob(digest)?
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("manifest blob is not UTF-8"),
+    }
+    let manifest = vessel.oci.ImageManifest.decode_json(text) catch {
+        std.json.Bad { .. } => fail StoreError.Malformed("manifest blob is invalid JSON"),
+    }
+    (digest, manifest)
+}
+
+/// Loads and decodes the `ImageConfig` referenced by `manifest`.
+pub fn Store.get_config(s: Store, manifest: vessel.oci.ImageManifest) -> vessel.oci.ImageConfig needs { std.sys.Fs } fails { StoreError } {
+    let raw = s.get_blob(manifest.config.digest)?
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("config blob is not UTF-8"),
+    }
+    vessel.oci.ImageConfig.decode_json(text) catch {
+        std.json.Bad { .. } => fail StoreError.Malformed("config blob is invalid JSON"),
+    }
+}
+
+/// Lists all locally tagged images sorted by tag name.
+pub fn Store.list_tags(s: Store) -> Vec<TagEntry> needs { std.sys.Fs } fails { StoreError } {
+    let refs = load_refs(s)?
+    let out: Vec<TagEntry> = []
+    for k in refs.tags.keys_view() {
+        if refs.tags.lookup(k) is .Some(v) {
+            out.push(TagEntry { tag: k.clone(), digest: v })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.tag < b.tag { .Less } else if a.tag > b.tag { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// Removes a tag from `refs.json` (run `Store.gc` afterwards to reclaim orphaned blobs).
+pub fn Store.remove_tag(s: Store, tag: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let refs = load_refs(s)?
+    let removed = refs.tags.remove(tag).is_some()
+    if removed {
+        save_refs(s, refs)?
+    }
+    removed
+}
+
+/// Unpacks every layer of `tag_or_digest` in order into `dest_dir`, applying whiteouts.
+pub fn Store.unpack_image(s: Store, tag_or_digest: str, dest_dir: str) -> UnpackReport needs { std.sys.Fs } fails { StoreError } {
+    let (_, manifest) = s.get_manifest(tag_or_digest)?
+    let report = UnpackReport {
+        layers_applied: 0,
+        files_written: 0,
+        dirs_created: 0,
+        symlinks_created: 0,
+        whiteouts_applied: 0,
+        opaque_dirs_cleared: 0,
+    }
+    for layer in manifest.layers {
+        let compressed = s.get_blob(layer.digest)?
+        let codec = vessel.oci.compression_of_media_type(layer.media_type)
+        let tar_bytes = decompress_layer(compressed, codec, DEFAULT_MAX_LAYER_BYTES)?
+        let st = apply_layer_to_dir(tar_bytes, dest_dir)?
+        report.layers_applied += 1
+        report.files_written += st.files_written
+        report.dirs_created += st.dirs_created
+        report.symlinks_created += st.symlinks_created
+        report.whiteouts_applied += st.whiteouts_applied
+        report.opaque_dirs_cleared += st.opaque_dirs_cleared
+    }
+    report
+}
+
+/// Runs mark-and-sweep garbage collection, deleting any blob not reachable from a live tag.
+pub fn Store.gc(s: Store) -> GcReport needs { std.sys.Fs } fails { StoreError } {
+    let live: Set<str> = Set.new()
+    let refs = load_refs(s)?
+
+    for k in refs.tags.keys_view() {
+        if refs.tags.lookup(k) is .Some(m_digest) {
+            if (try vessel.oci.Digest.parse(m_digest)).ok() is .Some(md) {
+                live.insert(md.hex.clone())
+                if (try s.get_manifest(m_digest)).ok() is .Some((_, manifest)) {
+                    if (try vessel.oci.Digest.parse(manifest.config.digest)).ok() is .Some(cd) {
+                        live.insert(cd.hex)
+                    }
+                    for layer in manifest.layers {
+                        if (try vessel.oci.Digest.parse(layer.digest)).ok() is .Some(ld) {
+                            live.insert(ld.hex)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let bdir = blobs_dir(s)
+    let files = std.sys.Fs.list(bdir) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed listing blobs dir"),
+    }
+    let kept: u64 = 0
+    let removed: u64 = 0
+    let reclaimed: u64 = 0
+    for f in files {
+        if live.contains(f.name) {
+            kept += 1
+        } else {
+            let full = std.path.join(bdir, f.name)
+            let sz: u64 = match (try std.sys.Fs.read(full)).ok() {
+                .Some(b) => b.len(),
+                .None => 0,
+            }
+            std.sys.Fs.remove(full) catch {
+                std.sys.IoError { .. } => fail StoreError.Io("failed removing dead blob: $full"),
+            }
+            removed += 1
+            reclaimed += sz
+        }
+    }
+    GcReport { blobs_kept: kept, blobs_removed: removed, bytes_reclaimed: reclaimed }
+}
+
+/// Analyzes FastCDC chunk-level deduplication across all layer blobs of all tagged images.
+pub fn Store.analyze_dedup(s: Store) -> DedupReport needs { std.sys.Fs } fails { StoreError } {
+    let tags = s.list_tags()?
+    let layer_tars: Vec<Vec<u8>> = []
+    for t in tags {
+        if (try s.get_manifest(t.digest)).ok() is .Some((_, m)) {
+            for layer in m.layers {
+                if (try s.get_blob(layer.digest)).ok() is .Some(raw) {
+                    let codec = vessel.oci.compression_of_media_type(layer.media_type)
+                    if (try decompress_layer(raw, codec, DEFAULT_MAX_LAYER_BYTES)).ok() is .Some(tar_b) {
+                        layer_tars.push(tar_b)
+                    }
+                }
+            }
+        }
+    }
+    analyze_chunks(layer_tars)
+}

@@ -1,0 +1,168 @@
+/// OCI layer compression (Gzip / Zstd) and rootfs unpacking with OCI whiteout support.
+namespace vessel.store
+
+/// Maximum uncompressed size allowed when extracting a single layer (256 MiB default cap).
+pub const DEFAULT_MAX_LAYER_BYTES: u64 = 268_435_456
+
+/// Errors returned by Vessel's OCI content store and layer extractor.
+@derive(Eq, Show)
+pub enum StoreError {
+    Io(str),
+    Malformed(str),
+    DigestMismatch { expected: str, actual: str },
+    NotFound(str),
+    DecompressFailed(str),
+}
+
+/// Statistics produced when applying one OCI layer onto a rootfs directory.
+@derive(Eq, Show, Copy)
+pub struct LayerApplyStats {
+    pub files_written: u64,
+    pub dirs_created: u64,
+    pub symlinks_created: u64,
+    pub whiteouts_applied: u64,
+    pub opaque_dirs_cleared: u64,
+}
+
+/// Compresses raw tar bytes using the selected OCI layer codec.
+pub fn compress_layer(tar_bytes: [u8], codec: vessel.oci.LayerCompression) -> Vec<u8> {
+    match codec {
+        .None => {
+            let out: Vec<u8> = Vec.with_capacity(tar_bytes.len())
+            for b in tar_bytes { out.push(b) }
+            out
+        },
+        .Gzip => std.compress.gzip.compress(tar_bytes),
+        .Zstd | .ZstdChunked => std.compress.zstd.compress(tar_bytes),
+    }
+}
+
+/// Decompresses an OCI layer blob into raw tar bytes according to its compression codec.
+pub fn decompress_layer(
+    raw: [u8],
+    codec: vessel.oci.LayerCompression,
+    max_bytes: u64,
+) -> Vec<u8> fails { StoreError } {
+    match codec {
+        .None => {
+            let out: Vec<u8> = Vec.with_capacity(raw.len())
+            for b in raw { out.push(b) }
+            out
+        },
+        .Gzip => {
+            std.compress.gzip.decompress(raw, max_bytes) catch {
+                _ => fail StoreError.DecompressFailed("gzip layer decompression failed"),
+            }
+        },
+        .Zstd | .ZstdChunked => {
+            std.compress.zstd.decompress(raw, max_bytes) catch {
+                _ => fail StoreError.DecompressFailed("zstd layer decompression failed"),
+            }
+        },
+    }
+}
+
+priv fn split_parent_base(path: str) -> (str, str) {
+    let parts = path.split("/")
+    if parts.len() <= 1 {
+        return ("", path.clone())
+    }
+    let base = parts[parts.len() - 1].clone()
+    let parent_parts: Vec<str> = []
+    for i in 0..(parts.len() - 1) {
+        parent_parts.push(parts[i].clone())
+    }
+    (std.text.join(parent_parts, "/"), base)
+}
+
+priv fn clear_directory_contents(dir: str) needs { std.sys.Fs } fails { StoreError } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed checking opaque dir: $dir"),
+    }
+    if !exists { return }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed listing opaque dir: $dir"),
+    }
+    for e in entries {
+        let child = std.path.join(dir, e.name)
+        std.sys.Fs.remove_tree(child) catch {
+            std.sys.IoError { .. } => fail StoreError.Io("failed removing opaque child: $child"),
+        }
+    }
+}
+
+/// Applies an uncompressed OCI layer tarball onto `rootfs_dir`, honoring `.wh.*` and `.wh..wh..opq` whiteouts.
+pub fn apply_layer_to_dir(tar_bytes: [u8], rootfs_dir: str) -> LayerApplyStats needs { std.sys.Fs } fails { StoreError } {
+    let entries = decode_tar(tar_bytes) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("invalid tar archive in OCI layer"),
+    }
+    std.sys.Fs.make_dir_all(rootfs_dir) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed creating rootfs dir: $rootfs_dir"),
+    }
+
+    let stats = LayerApplyStats {
+        files_written: 0,
+        dirs_created: 0,
+        symlinks_created: 0,
+        whiteouts_applied: 0,
+        opaque_dirs_cleared: 0,
+    }
+
+    // Pass 1: apply OCI whiteouts before writing new entries in this layer (OCI spec requirement).
+    for entry in entries {
+        let (parent, base) = split_parent_base(entry.path)
+        if base == ".wh..wh..opq" {
+            if parent.is_empty() {
+                clear_directory_contents(rootfs_dir)?
+            } else {
+                clear_directory_contents(std.path.join(rootfs_dir, parent))?
+            }
+            stats.opaque_dirs_cleared += 1
+        } else if base.starts_with(".wh.") {
+            let victim = base[4..base.len()]
+            let rel = if parent.is_empty() { victim.clone() } else { "${parent}/${victim}" }
+            let target = std.path.join(rootfs_dir, rel)
+            std.sys.Fs.remove_tree(target) catch {
+                std.sys.IoError { .. } => fail StoreError.Io("failed applying whiteout: $target"),
+            }
+            stats.whiteouts_applied += 1
+        }
+    }
+
+    // Pass 2: materialize directories, regular files, and symlinks.
+    for entry in entries {
+        let (parent, base) = split_parent_base(entry.path)
+        if base.starts_with(".wh.") { continue }
+        let full = std.path.join(rootfs_dir, entry.path)
+        if !parent.is_empty() {
+            let pdir = std.path.join(rootfs_dir, parent)
+            std.sys.Fs.make_dir_all(pdir) catch {
+                std.sys.IoError { .. } => fail StoreError.Io("failed creating parent dir: $pdir"),
+            }
+        }
+        match entry.kind {
+            .Dir => {
+                std.sys.Fs.make_dir_all(full) catch {
+                    std.sys.IoError { .. } => fail StoreError.Io("failed creating dir: $full"),
+                }
+                stats.dirs_created += 1
+            },
+            .File => {
+                std.sys.Fs.write(full, entry.data) catch {
+                    std.sys.IoError { .. } => fail StoreError.Io("failed writing file: $full"),
+                }
+                stats.files_written += 1
+            },
+            .Symlink => {
+                std.sys.Fs.remove_tree(full) catch {
+                    std.sys.IoError { .. } => fail StoreError.Io("failed clearing symlink target: $full"),
+                }
+                std.sys.Fs.symlink(entry.link_target, full) catch {
+                    std.sys.IoError { .. } => fail StoreError.Io("failed creating symlink: $full"),
+                }
+                stats.symlinks_created += 1
+            },
+        }
+    }
+    stats
+}

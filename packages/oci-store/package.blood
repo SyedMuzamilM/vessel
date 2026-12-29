@@ -1,0 +1,9 @@
+/// OCI Content-Addressable Store (CAS), deterministic Tar/Gzip/Zstd layers, whiteouts, FastCDC chunker, and GC.
+Package {
+    name: "vessel.store"
+    src: "src"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "vessel.oci", caps: [] }
+    ]
+}

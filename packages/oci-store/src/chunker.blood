@@ -1,0 +1,103 @@
+/// FastCDC content-defined chunking for cross-layer & cross-image deduplication analytics.
+namespace vessel.store
+
+/// Minimum, average, and maximum chunk boundaries (2 KiB / 8 KiB / 32 KiB).
+pub const CDC_MIN_CHUNK: u64 = 2048
+pub const CDC_AVG_CHUNK: u64 = 8192
+pub const CDC_MAX_CHUNK: u64 = 32_768
+
+/// A single content-defined chunk reference inside a layer stream.
+@derive(Eq, Show)
+pub struct ChunkRef {
+    pub blake3: str,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Cross-image deduplication summary produced by FastCDC analysis.
+@derive(Eq, Show, Copy)
+pub struct DedupReport {
+    pub total_bytes: u64,
+    pub unique_bytes: u64,
+    pub total_chunks: u64,
+    pub unique_chunks: u64,
+}
+
+/// Percentage of bytes saved by content-defined deduplication (0..=100).
+pub fn DedupReport.savings_percent(r: DedupReport) -> u64 {
+    if r.total_bytes == 0 || r.unique_bytes >= r.total_bytes { return 0 }
+    ((r.total_bytes - r.unique_bytes) * 100) / r.total_bytes
+}
+
+@overflow(wrap)
+priv fn gear_hash_byte(b: u8) -> u64 {
+    // SplitMix64 mixing constant turns each byte into a well-distributed 64-bit Gear table entry.
+    let x: u64 = (b.to_u64() + 1) * 0x9e37_79b9_7f4a_7c15
+    let y: u64 = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    (y ^ (y >> 27)) * 0x94d0_49bb_1331_11eb
+}
+
+@overflow(wrap)
+priv fn next_boundary(data: [u8], start: u64) -> u64 {
+    let rem = data.len() - start
+    if rem <= CDC_MIN_CHUNK {
+        return data.len()
+    }
+    let limit = if rem < CDC_MAX_CHUNK { data.len() } else { start + CDC_MAX_CHUNK }
+    let norm = start + CDC_AVG_CHUNK
+    let fp: u64 = 0
+    // FastCDC normalized chunking: stricter mask before avg, looser mask after avg.
+    let mask_s: u64 = 0x0000_0000_0000_3fff // 14 bits (~16 KiB) before avg
+    let mask_l: u64 = 0x0000_0000_0000_0fff // 12 bits (~4 KiB) after avg
+
+    let i: u64 = start + CDC_MIN_CHUNK
+    while i < limit {
+        fp = (fp << 1) + gear_hash_byte(data[i])
+        let mask = if i < norm { mask_s } else { mask_l }
+        if (fp & mask) == 0 {
+            return i + 1
+        }
+        i += 1
+    }
+    limit
+}
+
+/// Splits `data` into content-defined chunks hashed with BLAKE3.
+pub fn chunk_bytes(data: [u8]) -> Vec<ChunkRef> {
+    let chunks: Vec<ChunkRef> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let end = next_boundary(data, pos)
+        let d = vessel.oci.Digest.blake3(data[pos..end])
+        chunks.push(ChunkRef { blake3: d.hex, offset: pos, len: end - pos })
+        pos = end
+    }
+    chunks
+}
+
+/// Computes aggregate deduplication savings across a set of raw blobs or layers.
+pub fn analyze_chunks(blobs: [Vec<u8>]) -> DedupReport {
+    let seen: Set<str> = Set.new()
+    let total_bytes: u64 = 0
+    let unique_bytes: u64 = 0
+    let total_chunks: u64 = 0
+    let unique_chunks: u64 = 0
+
+    for blob in blobs {
+        let chunks = chunk_bytes(blob)
+        for c in chunks {
+            total_bytes += c.len
+            total_chunks += 1
+            if seen.insert(c.blake3.clone()) {
+                unique_bytes += c.len
+                unique_chunks += 1
+            }
+        }
+    }
+    DedupReport {
+        total_bytes: total_bytes,
+        unique_bytes: unique_bytes,
+        total_chunks: total_chunks,
+        unique_chunks: unique_chunks,
+    }
+}

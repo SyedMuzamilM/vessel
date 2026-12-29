@@ -1,0 +1,147 @@
+namespace vessel.store
+
+test "deterministic tar encoding sorts entries and handles PAX long paths" {
+    let long_path = "very/deeply/nested/directory/structure/that/definitely/exceeds/one/hundred/bytes/in/length/for/pax/testing/app.bin"
+    assert long_path.len() > 100
+
+    let entries: Vec<TarEntry> = [
+        TarEntry.file("z.txt", 0o644, std.bytes.of_str("zeta")),
+        TarEntry.dir("etc", 0o755),
+        TarEntry.file(long_path, 0o755, std.bytes.of_str("ELF")),
+        TarEntry.symlink("bin/sh", "/bin/busybox"),
+    ]
+    let tar_a = encode_tar(entries)
+
+    // Reversed input order must yield byte-identical deterministic output.
+    let reversed: Vec<TarEntry> = [
+        TarEntry.symlink("bin/sh", "/bin/busybox"),
+        TarEntry.file(long_path, 0o755, std.bytes.of_str("ELF")),
+        TarEntry.dir("etc", 0o755),
+        TarEntry.file("z.txt", 0o644, std.bytes.of_str("zeta")),
+    ]
+    let tar_b = encode_tar(reversed)
+    assert tar_a == tar_b
+
+    let decoded = decode_tar(tar_a)?
+    assert decoded.len() == 4
+    assert decoded[0].path == "bin/sh"
+    assert decoded[0].kind == .Symlink
+    assert decoded[0].link_target == "/bin/busybox"
+    assert decoded[1].path == "etc"
+    assert decoded[1].kind == .Dir
+    assert decoded[2].path == long_path
+    assert decoded[2].data == std.bytes.of_str("ELF")
+    assert decoded[3].path == "z.txt"
+}
+
+test "tar path sanitizer rejects directory traversal" {
+    assert sanitize_tar_path("/etc/./hosts")? == "etc/hosts"
+    assert (try sanitize_tar_path("../etc/passwd")).is_err()
+    assert (try sanitize_tar_path("a/b/../../c")).is_err()
+}
+
+test "gzip and zstd layer round-trip compression" {
+    let payload = std.bytes.of_str("vessel repeated layer content vessel repeated layer content vessel repeated layer content")
+    let tar_bytes = encode_tar([TarEntry.file("hello.txt", 0o644, payload)])
+
+    let gz = compress_layer(tar_bytes, .Gzip)
+    assert decompress_layer(gz, .Gzip, 1_048_576)? == tar_bytes
+
+    let zs = compress_layer(tar_bytes, .Zstd)
+    assert decompress_layer(zs, .Zstd, 1_048_576)? == tar_bytes
+    assert zs.len() < tar_bytes.len()
+}
+
+test "OCI whiteout and opaque dir unpacking works deterministically on MemFs" {
+    provide { std.sys.MemFs } {
+        let store = Store.init("/vessel-store")?
+
+        // Layer 1: base files + directory to be replaced opaquely
+        let l1_tar = encode_tar([
+            TarEntry.file("etc/keep.conf", 0o644, std.bytes.of_str("keep=1")),
+            TarEntry.file("etc/delete-me.conf", 0o644, std.bytes.of_str("old")),
+            TarEntry.file("var/cache/old1.tmp", 0o644, std.bytes.of_str("stale1")),
+            TarEntry.file("var/cache/old2.tmp", 0o644, std.bytes.of_str("stale2")),
+        ])
+        let l1_zstd = compress_layer(l1_tar, .Zstd)
+        let l1_desc = store.put_blob(vessel.oci.OCI_LAYER_TAR_ZSTD, l1_zstd)?
+
+        // Layer 2: deletes etc/delete-me.conf via .wh., clears var/cache via .wh..wh..opq, adds fresh file
+        let l2_tar = encode_tar([
+            TarEntry.file("etc/.wh.delete-me.conf", 0o644, []),
+            TarEntry.file("var/cache/.wh..wh..opq", 0o644, []),
+            TarEntry.file("var/cache/fresh.txt", 0o644, std.bytes.of_str("clean")),
+        ])
+        let l2_zstd = compress_layer(l2_tar, .Zstd)
+        let l2_desc = store.put_blob(vessel.oci.OCI_LAYER_TAR_ZSTD, l2_zstd)?
+
+        let cfg = vessel.oci.ImageConfig {
+            rootfs: vessel.oci.RootFs {
+                diff_ids: [
+                    vessel.oci.Digest.sha256(l1_tar).to_string(),
+                    vessel.oci.Digest.sha256(l2_tar).to_string(),
+                ],
+            },
+        }
+        let cfg_desc = store.put_blob(vessel.oci.OCI_IMAGE_CONFIG, std.bytes.of_str(cfg.encode_json()))?
+        let manifest = vessel.oci.ImageManifest {
+            config: cfg_desc,
+            layers: [l1_desc, l2_desc],
+        }
+        let _ = store.put_manifest("demo:v1", manifest)?
+
+        let report = store.unpack_image("demo:v1", "/rootfs")?
+        assert report.layers_applied == 2
+        assert report.whiteouts_applied == 1
+        assert report.opaque_dirs_cleared == 1
+
+        assert std.sys.Fs.read_text("/rootfs/etc/keep.conf")? == "keep=1"
+        assert !std.sys.Fs.exists("/rootfs/etc/delete-me.conf")?
+        assert !std.sys.Fs.exists("/rootfs/var/cache/old1.tmp")?
+        assert !std.sys.Fs.exists("/rootfs/var/cache/old2.tmp")?
+        assert std.sys.Fs.read_text("/rootfs/var/cache/fresh.txt")? == "clean"
+    }
+}
+
+test "CAS verifies digests and mark-and-sweep GC reclaims unreferenced blobs" {
+    provide { std.sys.MemFs } {
+        let store = Store.init("/gc-store")?
+        let live_layer = store.put_blob(vessel.oci.OCI_LAYER_TAR_ZSTD, std.bytes.of_str("live-layer"))?
+        let orphan_layer = store.put_blob(vessel.oci.OCI_LAYER_TAR_ZSTD, std.bytes.of_str("orphan-layer"))?
+        let cfg_desc = store.put_blob(vessel.oci.OCI_IMAGE_CONFIG, std.bytes.of_str(vessel.oci.ImageConfig {}.encode_json()))?
+        let manifest = vessel.oci.ImageManifest { config: cfg_desc, layers: [live_layer.clone()] }
+        let _ = store.put_manifest("app:latest", manifest)?
+
+        // Reject mismatched digest writes
+        let bad = try store.put_blob_verified(live_layer.digest, std.bytes.of_str("tampered"))
+        assert bad.is_err()
+
+        let gc1 = store.gc()?
+        assert gc1.blobs_kept == 3
+        assert gc1.blobs_removed == 1
+        assert gc1.bytes_reclaimed == 12
+        assert !store.has_blob(orphan_layer.digest)?
+        assert store.has_blob(live_layer.digest)?
+
+        assert store.remove_tag("app:latest")?
+        let gc2 = store.gc()?
+        assert gc2.blobs_kept == 0
+        assert gc2.blobs_removed == 3
+    }
+}
+
+test "FastCDC chunker detects high deduplication across similar layers" {
+    // Build a 40 KiB blob and a slightly modified copy (changed 10 bytes at the end).
+    let base: Vec<u8> = Vec.with_capacity(40_960)
+    for i in 0..40_960 {
+        base.push(((i * 31 + 17) % 251).to_u8())
+    }
+    let modified = base.clone()
+    modified[40_950] = 0xff
+    modified[40_951] = 0xfe
+
+    let report = analyze_chunks([base, modified])
+    assert report.total_bytes == 81_920
+    assert report.unique_bytes < 55_000
+    assert report.savings_percent() >= 30
+}
