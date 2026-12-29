@@ -1,0 +1,60 @@
+# Heavy 6-stage polyglot monorepo stress Vesselfile
+# Compare with heavy.Dockerfile: Zstd + single squashed layer + DAG dead-stage pruning + cgroup limits + non-root user
+vessel "1"
+compress zstd
+squash true
+isolate container
+limits memory=512m cpu=2.0 pids=256
+
+stage base {
+    from "node:22-alpine"
+    workdir "/workspace"
+}
+
+stage deps {
+    from "base"
+    cache "/pnpm/store"
+    copy "vendor/bundle-a.js" "./vendor/bundle-a.js"
+    copy "vendor/bundle-b.js" "./vendor/bundle-b.js"
+    copy "vendor/schema.json" "./vendor/schema.json"
+    run "echo installing heavy dependencies"
+}
+
+stage assets-builder {
+    from "base"
+    copy "assets/catalog.json" "./assets/catalog.json"
+    copy "assets/styles.css" "./assets/styles.css"
+    copy "assets/i18n-en.json" "./assets/i18n-en.json"
+    copy "assets/i18n-es.json" "./assets/i18n-es.json"
+    run "echo compiling frontend assets"
+}
+
+# Unused stage — automatically pruned by Vessel's BuildKit-style DAG planner!
+stage docs-heavy {
+    from "base"
+    copy "docs-huge/manual.txt" "./docs/manual.txt"
+    copy "docs-huge/api-dump.json" "./docs/api-dump.json"
+    run "echo building 20MB docs site"
+}
+
+stage app-builder {
+    from "deps"
+    copy --from=assets-builder "/workspace/assets" "./assets"
+    copy "src/app.sh" "./src/app.sh"
+    copy "src/config.json" "./src/config.json"
+    copy "src/routes.js" "./src/routes.js"
+    run "echo building service"
+}
+
+stage runner {
+    from "node:22-alpine"
+    workdir "/app"
+    env NODE_ENV="production"
+    env APP_TIER="heavy"
+    copy --from=deps "/workspace/vendor" "./vendor"
+    copy --from=assets-builder "/workspace/assets" "./assets"
+    copy --from=app-builder "/workspace/src" "./src"
+    expose 8080
+    user "65532:65532"
+    cmd ["/bin/sh", "/app/src/app.sh"]
+}

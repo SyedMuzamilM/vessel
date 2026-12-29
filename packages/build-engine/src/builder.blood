@@ -170,6 +170,8 @@ priv struct StageSnapshot {
     pub layer_tars: Vec<Vec<u8>>,
     pub layer_descs: Vec<vessel.oci.Descriptor>,
     pub config: vessel.oci.ImageConfig,
+    pub cache_key: str,
+    pub raw_bytes: u64,
 }
 
 priv fn compute_step_cache_key(parent_key: str, desc: str, payload: [u8]) -> str {
@@ -221,6 +223,8 @@ pub fn build_image(
             layer_tars: [],
             layer_descs: [],
             config: vessel.oci.ImageConfig {},
+            cache_key: "",
+            raw_bytes: 0,
         }
         let parent_key = "base:${stage.base_image}"
 
@@ -344,12 +348,12 @@ pub fn build_image(
                         let cached_desc: Option<vessel.oci.Descriptor> = .None
                         if opts.use_cache {
                             if (try store.cache_get(step_key)).ok() is .Some(.Some(hit_digest)) {
-                                if (try store.get_blob(hit_digest)).ok() is .Some(hit_bytes) {
+                                if (try store.blob_size(hit_digest)).ok() is .Some(hit_len) {
                                     cache_hits += 1
                                     cached_desc = .Some(vessel.oci.Descriptor {
                                         media_type: media_type.clone(),
                                         digest: hit_digest,
-                                        size: hit_bytes.len(),
+                                        size: hit_len,
                                     })
                                 }
                             }
@@ -386,6 +390,10 @@ pub fn build_image(
                 _ => {},
             }
         }
+        snap.cache_key = parent_key
+        let sum_raw: u64 = 0
+        for tb in snap.layer_tars { sum_raw += tb.len() }
+        snap.raw_bytes = sum_raw
         snapshots.insert(st_name.clone(), snap)
     }
 
@@ -394,32 +402,66 @@ pub fn build_image(
         fail BuildError.UnknownStage("final stage missing after execution")
     }
 
-    // Optional layer squashing: collapse all final-stage files into 1 minimal deterministic layer!
+    // Optional layer squashing: collapse all final-stage files into 1 minimal deterministic layer (with BLAKE3 squash cache!).
     let out_layers: Vec<vessel.oci.Descriptor> = []
     let total_uncompressed: u64 = 0
 
     if squash && !final_snap.files.is_empty() {
-        let entries: Vec<vessel.store.TarEntry> = []
-        for k in final_snap.files.keys_view() {
-            if final_snap.files.lookup(k) is .Some(data) {
-                entries.push(vessel.store.TarEntry.file(k, 0o644, move data))
+        let squash_key = compute_step_cache_key("SQUASH:${media_type}", final_snap.cache_key, [])
+        let squash_hit = false
+        if opts.use_cache {
+            if (try store.cache_get(squash_key)).ok() is .Some(.Some(packed)) {
+                let parts = packed.split("|")
+                if parts.len() == 3 {
+                    let s_digest = parts[0].clone()
+                    let s_diff = parts[1].clone()
+                    let s_raw = std.num.parse_u64(parts[2]) catch {
+                        std.Malformed { .. } => final_snap.raw_bytes,
+                        std.Overflow { .. } => final_snap.raw_bytes,
+                    }
+                    if (try store.blob_size(s_digest)).ok() is .Some(hit_len) {
+                        out_layers.push(vessel.oci.Descriptor {
+                            media_type: media_type.clone(),
+                            digest: s_digest,
+                            size: hit_len,
+                        })
+                        final_snap.config.rootfs.diff_ids = [s_diff]
+                        total_uncompressed = s_raw
+                        cache_hits += 1
+                        squash_hit = true
+                    }
+                }
             }
         }
-        let squashed_tar = vessel.store.encode_tar(entries)
-        total_uncompressed = squashed_tar.len()
-        let compressed = vessel.store.compress_layer(squashed_tar, codec)
-        let desc = store.put_blob(media_type, compressed) catch {
-            e => fail BuildError.Store(e),
+        if !squash_hit {
+            let entries: Vec<vessel.store.TarEntry> = []
+            for k in final_snap.files.keys_view() {
+                if final_snap.files.lookup(k) is .Some(data) {
+                    entries.push(vessel.store.TarEntry.file(k, 0o644, move data))
+                }
+            }
+            let squashed_tar = vessel.store.encode_tar(entries)
+            total_uncompressed = squashed_tar.len()
+            let diff_id = vessel.oci.Digest.sha256(squashed_tar).to_string()
+            let compressed = vessel.store.compress_layer(squashed_tar, codec)
+            let desc = store.put_blob(media_type, compressed) catch {
+                e => fail BuildError.Store(e),
+            }
+            if opts.use_cache {
+                let packed = "${desc.digest}|${diff_id}|${total_uncompressed}"
+                store.cache_put(squash_key, packed) catch {
+                    e => fail BuildError.Store(e),
+                }
+            }
+            out_layers.push(desc)
+            final_snap.config.rootfs.diff_ids = [diff_id]
+            cache_misses += 1
         }
-        out_layers.push(desc)
-        final_snap.config.rootfs.diff_ids = [vessel.oci.Digest.sha256(squashed_tar).to_string()]
     } else {
         for ld in final_snap.layer_descs {
             out_layers.push(ld.clone())
         }
-        for tb in final_snap.layer_tars {
-            total_uncompressed += tb.len()
-        }
+        total_uncompressed = final_snap.raw_bytes
     }
 
     let cfg_json = final_snap.config.encode_json()

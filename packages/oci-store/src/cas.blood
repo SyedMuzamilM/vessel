@@ -129,6 +129,15 @@ pub fn Store.has_blob(s: Store, digest_str: str) -> bool needs { std.sys.Fs } fa
     }
 }
 
+/// Returns the on-disk byte size of a CAS blob in O(1) via `lstat` without reading its payload.
+pub fn Store.blob_size(s: Store, digest_str: str) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let path = blob_path_for(s, digest_str)?
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => fail StoreError.NotFound("blob not found: $digest_str"),
+    }
+    st.len
+}
+
 /// Reads and integrity-verifies a blob from the CAS.
 pub fn Store.get_blob(s: Store, digest_str: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
     let expected = vessel.oci.Digest.parse(digest_str) catch {
