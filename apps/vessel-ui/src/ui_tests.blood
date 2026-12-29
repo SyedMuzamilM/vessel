@@ -1,0 +1,36 @@
+namespace vessel.ui
+
+test "Vessel Desktop loads local store, handles container start/stop, VM config, and draws headlessly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ui-proj")?
+        std.sys.write_text("/ui-proj/app.js", "console.log('hi')")?
+        std.sys.write_text("/ui-proj/Vesselfile", """
+vessel "1"
+compress zstd
+stage runtime {
+    from "scratch"
+    copy "." "/app"
+}
+""")?
+        let store = vessel.store.Store.init("/ui-store")?
+        let spec = vessel.build.parse_buildfile("Vesselfile", std.sys.Fs.read_text("/ui-proj/Vesselfile")?)?
+        let _ = vessel.build.build_image(store, spec, "/ui-proj", vessel.build.BuildOptions { tag: "ui-img:v1" })?
+        let mgr = vessel.runtime.ContainerManager.init("/ui-store")?
+        let _ = mgr.create(store, "web-1", "ui-img:v1", [], vessel.oci.ResourceLimits {}, .Container, true)?
+
+        let s = load_app_state("/ui-store", .Overview)
+        assert s.images.len() == 1
+        assert s.containers.len() == 1
+        assert s.running_count == 0
+
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .StartContainer(0), mut cmds)
+        assert s.running_count == 1
+        handle_msg(mut s, .StopContainer(0), mut cmds)
+        assert s.running_count == 0
+        handle_msg(mut s, .IncVmCpus, mut cmds)
+        assert s.vm_cfg.cpus == 3
+        handle_msg(mut s, .SaveVm, mut cmds)
+        assert std.sys.Fs.exists("/ui-store/vm/config.json")?
+    }
+}

@@ -1,0 +1,35 @@
+/// Images inventory & CAS pruning view for Vessel Desktop.
+namespace vessel.ui
+
+/// Renders the local OCI Images panel.
+pub fn draw_images(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.col("images-view", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        v.row("img-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("img-title", "Local OCI Images (${s.images.len()})", p.title)
+            v.space()
+            v.button_styled("img-refresh", "Refresh", p.nav_idle, .Refresh)
+            v.button_styled("img-prune", "Prune Unused Blobs", p.nav_active, .PruneBlobs)
+        }
+
+        if s.images.is_empty() {
+            v.col("img-empty", ui.Box { w: .Fill, style: p.card, gap: 6.0 }) { mut v =>
+                v.text("e1", "No OCI images in ${s.root} yet.", p.h2)
+                v.text("e2", "Build one with: vessel build -t myapp:v1 .", p.muted)
+            }
+        } else {
+            v.col("img-list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                for i in 0..s.images.len() {
+                    let img = s.images[i]
+                    v.row("img-row-${i}", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: p.row_card }) { mut v =>
+                        v.col("img-meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("tag", img.tag, p.h2)
+                            v.text("sub", "sha256:${img.short_digest}  |  ${img.layers} layer(s)  |  ${img.codec_label}", p.muted)
+                        }
+                        v.text("sz", img.size_label, p.badge_idle)
+                        v.button_styled("rm-${i}", "Untag", p.nav_idle, .RemoveImage(i))
+                    }
+                }
+            }
+        }
+    }
+}

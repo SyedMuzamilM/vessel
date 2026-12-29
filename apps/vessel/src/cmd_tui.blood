@@ -1,0 +1,200 @@
+/// Interactive Vessel Terminal Dashboard (`vessel tui`) built with Blood's `pkg/tui`.
+namespace vessel
+
+/// Active navigation tab inside `vessel tui`.
+@derive(Copy, Eq, Show)
+pub enum TuiTab {
+    Containers,
+    Images,
+    MicroVm,
+}
+
+/// Interactive messages dispatched by buttons and key chords inside `vessel tui`.
+@derive(Copy, Eq)
+pub enum TuiMsg {
+    TabContainers,
+    TabImages,
+    TabVm,
+    Refresh,
+    Prune,
+    Quit,
+}
+
+/// Lightweight cached row rendered in the Images tab.
+pub struct TuiImageRow {
+    pub tag: str,
+    pub digest_short: str,
+    pub layers: u64,
+    pub size_label: str,
+}
+
+/// Lightweight cached row rendered in the Containers tab.
+pub struct TuiContainerRow {
+    pub id: str,
+    pub image: str,
+    pub state_label: str,
+    pub ports_label: str,
+    pub mem_label: str,
+}
+
+/// Retained state for the Vessel TUI dashboard.
+pub struct TuiState {
+    pub root: str,
+    pub tab: TuiTab = .Containers,
+    pub images: Vec<TuiImageRow> = [],
+    pub containers: Vec<TuiContainerRow> = [],
+    pub dedup_savings_pct: u64 = 0,
+    pub status_line: str = "Ready — Tab/1-3 switch view | r refresh | p prune | q quit",
+}
+
+/// Loads current local images, containers, and FastCDC dedup summary from `root`.
+pub fn load_tui_state(root: str) -> TuiState needs { std.sys.Fs } {
+    let st = TuiState { root: root.clone() }
+    if (try vessel.store.Store.init(root)).ok() is .Some(store) {
+        if (try store.list_tags()).ok() is .Some(tags) {
+            for t in tags {
+                let short_d = if t.digest.len() >= 19 { t.digest[7..19].clone() } else { t.digest.clone() }
+                let (lc, sz): (u64, str) = match (try store.get_manifest(t.digest)).ok() {
+                    .Some((_, m)) => (m.layers.len(), format_bytes(m.total_layer_bytes())),
+                    .None => (0, "0 B"),
+                }
+                st.images.push(TuiImageRow { tag: t.tag.clone(), digest_short: short_d, layers: lc, size_label: sz })
+            }
+        }
+        if (try store.analyze_dedup()).ok() is .Some(dedup) {
+            st.dedup_savings_pct = dedup.savings_percent()
+        }
+    }
+    if (try vessel.runtime.ContainerManager.init(root)).ok() is .Some(mgr) {
+        if (try mgr.list()).ok() is .Some(cs) {
+            for c in cs {
+                let ports = if c.ports.is_empty() { "-" } else { std.text.join(c.ports, ",") }
+                let mem = if c.limits.memory_bytes == 0 { "unlimited" } else { format_bytes(c.limits.memory_bytes) }
+                st.containers.push(TuiContainerRow {
+                    id: c.id.clone(),
+                    image: c.image.clone(),
+                    state_label: "${c.state}",
+                    ports_label: ports,
+                    mem_label: mem,
+                })
+            }
+        }
+    }
+    st
+}
+
+/// Renders one retained frame of the Vessel TUI dashboard.
+pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), gap: 1 }) { mut v =>
+        v.row(tui.Box { width: .Fill, gap: 2 }) { mut v =>
+            v.text("VESSEL ${VESSEL_VERSION}", .{ bold: true })
+            v.text("Images: ${s.images.len()}  Containers: ${s.containers.len()}  Dedup: ${s.dedup_savings_pct}%", .{ dim: true })
+        }
+        v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+            v.button("tab-containers", "[1] Containers", .TabContainers)
+            v.button("tab-images", "[2] Images", .TabImages)
+            v.button("tab-vm", "[3] Micro-VM", .TabVm)
+            v.button("act-refresh", "[r] Refresh", .Refresh)
+            v.button("act-prune", "[p] Prune", .Prune)
+            v.button("act-quit", "[q] Quit", .Quit)
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), border: .Rounded }) { mut v =>
+            match s.tab {
+                .Containers => {
+                    v.text("CONTAINERS (ID / IMAGE / STATE / PORTS / MEM)", .{ bold: true })
+                    if s.containers.is_empty() {
+                        v.text("No containers yet. Run `vessel compose up` or `vessel create <image>`.", .{ dim: true })
+                    } else {
+                        for c in s.containers {
+                            v.text_untrusted("  ${c.id}   ${c.image}   ${c.state_label}   ${c.ports_label}   ${c.mem_label}", .{})
+                        }
+                    }
+                },
+                .Images => {
+                    v.text("OCI IMAGES (TAG / DIGEST / LAYERS / SIZE)", .{ bold: true })
+                    if s.images.is_empty() {
+                        v.text("No local images yet. Run `vessel build -t app:v1 .`.", .{ dim: true })
+                    } else {
+                        for img in s.images {
+                            v.text_untrusted("  ${img.tag}   ${img.digest_short}   ${img.layers} layer(s)   ${img.size_label}", .{})
+                        }
+                    }
+                },
+                .MicroVm => {
+                    let vm = vessel.runtime.MicroVmConfig.default_apple_silicon()
+                    v.text("APPLE SILICON MICRO-VM (Virtualization.framework)", .{ bold: true })
+                    v.text("  CPUs: ${vm.cpus} | Memory Cap: ${vm.memory_mib} MiB | Balloon: ${vm.balloon_enabled}", .{})
+                    v.text("  Kernel: ${vm.kernel_path} | Initramfs: ${vm.initrd_path}", .{})
+                    v.text("  Vsock Port: ${vm.vsock_port}", .{})
+                    v.text("  Cmdline: ${vm.kernel_cmdline()}", .{ dim: true })
+                },
+            }
+        }
+        v.text(s.status_line, .{ dim: true })
+    }
+}
+
+/// Applies a TUI message and returns the next `tui.Action`.
+pub fn update_tui(mut s: TuiState, msg: TuiMsg) -> tui.Action needs { std.sys.Fs } {
+    match msg {
+        .TabContainers => { s.tab = .Containers; .Redraw },
+        .TabImages => { s.tab = .Images; .Redraw },
+        .TabVm => { s.tab = .MicroVm; .Redraw },
+        .Refresh => {
+            let tab = s.tab
+            s = load_tui_state(s.root)
+            s.tab = tab
+            s.status_line = "Refreshed local store (${s.images.len()} images, ${s.containers.len()} containers)"
+            .Redraw
+        },
+        .Prune => {
+            if (try vessel.store.Store.init(s.root)).ok() is .Some(store) {
+                if (try store.gc()).ok() is .Some(rep) {
+                    s.status_line = "Pruned ${rep.blobs_removed} blob(s), reclaimed ${format_bytes(rep.bytes_reclaimed)}"
+                }
+            }
+            .Redraw
+        },
+        .Quit => .Quit,
+    }
+}
+
+priv fn tui_on_key(mut s: TuiState, ev: terminal.Event) -> tui.Action needs { std.sys.Fs } {
+    if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
+    if tui.matches_chord(tui.chord('1', 0), ev) { return update_tui(mut s, .TabContainers) }
+    if tui.matches_chord(tui.chord('2', 0), ev) { return update_tui(mut s, .TabImages) }
+    if tui.matches_chord(tui.chord('3', 0), ev) { return update_tui(mut s, .TabVm) }
+    if tui.matches_chord(tui.chord('r', 0), ev) { return update_tui(mut s, .Refresh) }
+    if tui.matches_chord(tui.chord('p', 0), ev) { return update_tui(mut s, .Prune) }
+    .None
+}
+
+/// Launches the live interactive Vessel TUI terminal session (called from `main` with terminal host services).
+pub fn run_tui_loop(root: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+} {
+    let config = tui.RunConfig { title: "Vessel TUI" }
+    let rt = tui.Runtime.new<TuiMsg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<TuiMsg>(16)
+    defer std.sync.Channel.release(inbox)
+
+    let state = load_tui_state(root)
+    let status = tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut s, mut v => draw_tui(s, mut v) },
+        { mut s, move msg => update_tui(mut s, msg) },
+        { mut s, ev, _ => tui_on_key(mut s, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}

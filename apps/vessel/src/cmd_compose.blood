@@ -1,0 +1,126 @@
+/// Compose CLI commands: `vessel compose up | down | ps | config`.
+namespace vessel
+
+priv fn project_dir_of(compose_file: str) -> str {
+    std.path.parent(compose_file) catch { NotFound { .. } => "." }
+}
+
+/// Implements `vessel compose <up|down|ps|config> [-f file] [-p project] [--build] [--squash] [services...]`.
+pub fn cmd_compose(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let explicit_file = ""
+    let project_name = "vessel-app"
+    let force_build = false
+    let squash = false
+    let sub = ""
+    let services: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-f" || a == "--file") && i + 1 < args.len() {
+            explicit_file = args[i + 1].clone()
+            i += 2
+        } else if (a == "-p" || a == "--project-name") && i + 1 < args.len() {
+            project_name = args[i + 1].clone()
+            i += 2
+        } else if a == "--build" {
+            force_build = true
+            i += 1
+        } else if a == "--squash" {
+            squash = true
+            i += 1
+        } else if sub.is_empty() && !a.starts_with("-") {
+            sub = a.clone()
+            i += 1
+        } else if !a.starts_with("-") {
+            services.push(a.clone())
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    if sub.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel compose [-f file] [-p name] <up|down|ps|config> [services...]")
+        return 1
+    }
+
+    let cpath = find_compose_file(".", explicit_file) catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("error: no vessel-compose.yaml, compose.yaml, or docker-compose.yml found")
+            return 1
+        },
+    }
+    let src = std.sys.Fs.read_text(cpath) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed reading $cpath"); return 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: $cpath is not UTF-8"); return 1 },
+    }
+    let spec = vessel.compose.parse_compose(src, project_name, Map.new()) catch {
+        e => { std.sys.Stdio.eprintln("compose parse error: $e"); return 1 },
+    }
+
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let mgr = vessel.runtime.ContainerManager.init(root) catch {
+        e => { std.sys.Stdio.eprintln("runtime error: $e"); return 1 },
+    }
+
+    if sub == "config" {
+        let order = vessel.compose.plan_compose_order(spec, services) catch {
+            e => { std.sys.Stdio.eprintln("compose dag error: $e"); return 1 },
+        }
+        println("Compose Project: ${spec.project_name} (${cpath})")
+        println("Startup Order:   ${std.text.join(order, " -> ")}")
+        for s in spec.services {
+            let ports = if s.ports.is_empty() { "-" } else { std.text.join(s.ports, ",") }
+            println("  - ${s.name} (image=${s.image}, ports=${ports}, restart=${s.restart})")
+        }
+        0
+    } else if sub == "up" {
+        let pdir = project_dir_of(cpath)
+        let rep = vessel.compose.compose_up(
+            store,
+            mgr,
+            spec,
+            pdir,
+            vessel.compose.ComposeUpOptions {
+                force_build: force_build,
+                selected_services: services,
+                override_zstd: true,
+                override_squash: squash,
+            },
+        ) catch {
+            e => { std.sys.Stdio.eprintln("compose up error: $e"); return 1 },
+        }
+        println("Compose project '${rep.project_name}' is UP:")
+        if !rep.built_images.is_empty() {
+            println("  Built:   ${std.text.join(rep.built_images, ", ")}")
+        }
+        println("  Running: ${std.text.join(rep.started_services, ", ")}")
+        0
+    } else if sub == "ps" {
+        let list = vessel.compose.compose_ps(mgr, spec.project_name) catch {
+            e => { std.sys.Stdio.eprintln("compose ps error: $e"); return 1 },
+        }
+        if list.is_empty() {
+            println("No running services for compose project '${spec.project_name}'.")
+            return 0
+        }
+        println("SERVICE         CONTAINER       STATE     PORTS")
+        for c in list {
+            let ports = if c.ports.is_empty() { "-" } else { std.text.join(c.ports, ",") }
+            println("${c.compose_service}   ${c.id}   ${c.state}   ${ports}")
+        }
+        0
+    } else if sub == "down" {
+        let rep = vessel.compose.compose_down(mgr, spec.project_name) catch {
+            e => { std.sys.Stdio.eprintln("compose down error: $e"); return 1 },
+        }
+        println("Stopped & removed ${rep.removed_containers.len()} service(s) for '${rep.project_name}'")
+        0
+    } else {
+        std.sys.Stdio.eprintln("vessel compose: unknown subcommand '$sub' (expected up|down|ps|config)")
+        2
+    }
+}

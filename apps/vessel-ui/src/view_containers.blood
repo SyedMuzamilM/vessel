@@ -1,0 +1,47 @@
+/// Containers list, lifecycle controls, and log viewer for Vessel Desktop.
+namespace vessel.ui
+
+/// Renders the Containers management view with Start/Stop/Remove controls and logs panel.
+pub fn draw_containers(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.col("ctr-view", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        v.row("ctr-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("ctr-title", "Containers (${s.containers.len()})", p.title)
+            v.space()
+            v.button_styled("ctr-refresh", "Refresh", p.nav_idle, .Refresh)
+        }
+
+        if s.containers.is_empty() {
+            v.col("ctr-empty", ui.Box { w: .Fill, style: p.card, gap: 6.0 }) { mut v =>
+                v.text("ce1", "No containers created yet.", p.h2)
+                v.text("ce2", "Run `vessel compose up` or `vessel create --name api <image>`.", p.muted)
+            }
+        } else {
+            v.col("ctr-list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                for i in 0..s.containers.len() {
+                    let c = s.containers[i]
+                    let badge = if c.state == .Running { p.badge_ok } else { p.badge_idle }
+                    v.row("ctr-row-${i}", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: p.row_card }) { mut v =>
+                        v.col("ctr-meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text("cid", "${c.id}  (${c.image})", p.h2)
+                            v.text("csub", "Ports: ${c.ports_label}  |  Mem: ${c.mem_label}  |  Compose: ${c.compose_label}", p.muted)
+                        }
+                        v.text("cstate", "${c.state}", badge)
+                        v.button_styled("sel-${i}", "Logs", p.nav_idle, .SelectContainer(i))
+                        if c.state == .Running {
+                            v.button_styled("stop-${i}", "Stop", p.nav_idle, .StopContainer(i))
+                        } else {
+                            v.button_styled("start-${i}", "Start", p.nav_active, .StartContainer(i))
+                        }
+                        v.button_styled("del-${i}", "Remove", p.nav_idle, .RemoveContainer(i))
+                    }
+                }
+            }
+
+            v.col("logs-panel", ui.Box { w: .Fill, gap: 6.0, style: p.log_box }) { mut v =>
+                v.text("logs-h", "Selected Container Logs", p.h2)
+                let body = if s.selected_logs.is_empty() { "(no logs recorded yet)" } else { s.selected_logs }
+                v.text("logs-body", body, p.muted)
+            }
+        }
+    }
+}

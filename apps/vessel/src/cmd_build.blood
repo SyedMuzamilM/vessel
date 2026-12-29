@@ -1,0 +1,195 @@
+/// Build commands: `vessel init`, `vessel analyze`, and `vessel build`.
+namespace vessel
+
+/// Implements `vessel init [--dockerfile]`.
+pub fn cmd_init(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let want_docker = false
+    for a in args {
+        if a == "--dockerfile" { want_docker = true }
+    }
+    if want_docker {
+        let sample = """
+# syntax=docker/dockerfile:1
+FROM scratch AS runtime
+WORKDIR /app
+COPY . /app
+USER 65532:65532
+ENTRYPOINT ["/app/server"]
+"""
+        std.sys.write_text("Dockerfile", sample) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed writing Dockerfile")
+                return 1
+            },
+        }
+        println("Created optimized starter Dockerfile")
+    } else {
+        let sample = """
+# Vessel native buildfile — small, reproducible Zstd images by default
+vessel "1"
+compress zstd
+squash true
+isolate container
+limits memory=256m cpu=1.0 pids=128
+
+stage runtime {
+    from "scratch"
+    workdir "/app"
+    copy "." "/app"
+    env APP_ENV="production"
+    expose 8080
+    user "65532:65532"
+    entrypoint ["/app/server"]
+}
+"""
+        std.sys.write_text("Vesselfile", sample) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed writing Vesselfile")
+                return 1
+            },
+        }
+        println("Created optimized starter Vesselfile")
+    }
+
+    if (try std.sys.Fs.exists(".vesselignore")).ok() != .Some(true) {
+        std.sys.write_text(".vesselignore", ".git/\n.blood/\n.vessel-data/\ntarget/\n*.log\n.DS_Store\n") catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warning: failed creating .vesselignore")
+                return 0
+            },
+        }
+        println("Created .vesselignore")
+    }
+    0
+}
+
+/// Implements `vessel analyze [-f <file>]`.
+pub fn cmd_analyze(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let explicit = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if (args[i] == "-f" || args[i] == "--file") && i + 1 < args.len() {
+            explicit = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let path = find_buildfile(".", explicit) catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("error: no Vesselfile, Dockerfile, or Containerfile found")
+            return 1
+        },
+    }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed reading $path"); return 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: $path is not UTF-8"); return 1 },
+    }
+    let spec = vessel.build.parse_buildfile(path, src) catch {
+        e => { std.sys.Stdio.eprintln("parse error: $e"); return 1 },
+    }
+    let dag = vessel.build.plan_dag(spec, "") catch {
+        e => { std.sys.Stdio.eprintln("dag error: $e"); return 1 },
+    }
+    println("File:        $path (${spec.kind})")
+    println("Compression: ${spec.config.compression} | Squash: ${spec.config.squash} | Isolate: ${spec.config.isolation}")
+    println("Stages:      ${spec.stages.len()} total | DAG Order: ${std.text.join(dag.order, " -> ")}")
+    if !dag.pruned_stages.is_empty() {
+        println("Pruned:      ${std.text.join(dag.pruned_stages, ", ")}")
+    }
+    let tips = vessel.build.analyze_spec(spec)
+    if tips.is_empty() {
+        println("Advice:      none — buildfile looks tight and clean!")
+    } else {
+        println("")
+        println("Optimization & Security Advice:")
+        for tip in tips {
+            println("  [${tip.severity}] (${tip.stage}): ${tip.message}")
+        }
+    }
+    0
+}
+
+/// Implements `vessel build [-f file] [-t tag] [--target stage] [--zstd|--gzip] [--squash] [--no-cache] [context]`.
+pub fn cmd_build(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let explicit = ""
+    let tag = "app:latest"
+    let target = ""
+    let context_dir = "."
+    let use_cache = true
+    let override_squash: Option<bool> = .None
+    let override_comp: Option<vessel.oci.LayerCompression> = .None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-f" || a == "--file") && i + 1 < args.len() {
+            explicit = args[i + 1].clone()
+            i += 2
+        } else if (a == "-t" || a == "--tag") && i + 1 < args.len() {
+            tag = args[i + 1].clone()
+            i += 2
+        } else if a == "--target" && i + 1 < args.len() {
+            target = args[i + 1].clone()
+            i += 2
+        } else if a == "--squash" {
+            override_squash = .Some(true)
+            i += 1
+        } else if a == "--zstd" {
+            override_comp = .Some(.Zstd)
+            i += 1
+        } else if a == "--gzip" {
+            override_comp = .Some(.Gzip)
+            i += 1
+        } else if a == "--no-cache" {
+            use_cache = false
+            i += 1
+        } else if !a.starts_with("-") {
+            context_dir = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let path = find_buildfile(context_dir, explicit) catch {
+        std.NotFound { .. } => {
+            std.sys.Stdio.eprintln("error: no Vesselfile, Dockerfile, or Containerfile in '$context_dir'")
+            return 1
+        },
+    }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed reading $path"); return 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("error: $path is not UTF-8"); return 1 },
+    }
+    let spec = vessel.build.parse_buildfile(path, src) catch {
+        e => { std.sys.Stdio.eprintln("parse error: $e"); return 1 },
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let res = vessel.build.build_image(
+        store,
+        spec,
+        context_dir,
+        vessel.build.BuildOptions {
+            tag: tag,
+            target_stage: target,
+            use_cache: use_cache,
+            override_squash: override_squash,
+            override_compression: override_comp,
+        },
+    ) catch {
+        e => { std.sys.Stdio.eprintln("build error: $e"); return 1 },
+    }
+
+    println("Built ${res.tag} (${res.manifest_digest})")
+    println("  Stages:       ${std.text.join(res.stages_executed, " -> ")}")
+    if !res.stages_pruned.is_empty() {
+        println("  Pruned:       ${std.text.join(res.stages_pruned, ", ")}")
+    }
+    println("  Layers:       ${res.layer_count} (squashed: ${res.squashed})")
+    println("  Size:         ${format_bytes(res.total_compressed_bytes)} compressed / ${format_bytes(res.total_uncompressed_bytes)} raw")
+    println("  BLAKE3 Cache: ${res.cache_hits} hit(s), ${res.cache_misses} miss(es)")
+    0
+}

@@ -1,7 +1,8 @@
 namespace vessel
 
-test "CLI runs end-to-end build, inspect, create, ps, rm, dedup, vm init, and prune on MemFs" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+test "CLI end-to-end build, tag, compose up/ps/down, inspect, create, logs, dedup, vm, and prune" {
+    provide { std.sys.Host } {
+      provide { std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/proj/app")?
         std.sys.write_text("/proj/app/hello.txt", "vessel-cli-ok")?
         std.sys.write_text("/proj/Vesselfile", """
@@ -14,16 +15,68 @@ stage runtime {
     entrypoint ["/app/hello.txt"]
 }
 """)?
+        std.sys.write_text("/proj/compose.yaml", """
+services:
+  web:
+    container_name: proj-web
+    build:
+      context: .
+      dockerfile: Vesselfile
+    ports:
+      - '8080:8080'
+""")?
 
         assert run_cli("/store", ["build", "-t", "demo:1", "/proj"]) == 0
+        assert run_cli("/store", ["tag", "demo:1", "demo:latest"]) == 0
         assert run_cli("/store", ["images"]) == 0
         assert run_cli("/store", ["inspect", "demo:1"]) == 0
         assert run_cli("/store", ["create", "--name", "box1", "--memory", "128m", "--cpu", "0.5", "demo:1"]) == 0
         assert run_cli("/store", ["ps"]) == 0
+        assert run_cli("/store", ["logs", "box1"]) == 0
         assert std.sys.Fs.read_text("/store/containers/box1/rootfs/app/hello.txt")? == "vessel-cli-ok"
         assert run_cli("/store", ["rm", "box1"]) == 0
+
+        // Compose up -> ps -> down
+        assert run_cli("/store", ["compose", "-f", "/proj/compose.yaml", "-p", "proj", "up"]) == 0
+        assert run_cli("/store", ["compose", "-f", "/proj/compose.yaml", "-p", "proj", "ps"]) == 0
+        assert run_cli("/store", ["compose", "-f", "/proj/compose.yaml", "-p", "proj", "down"]) == 0
+
+        assert run_cli("/store", ["rmi", "demo:latest"]) == 0
         assert run_cli("/store", ["dedup"]) == 0
         assert run_cli("/store", ["vm", "init"]) == 0
         assert run_cli("/store", ["prune"]) == 0
+      }
+    }
+}
+
+test "Vessel TUI renders containers, switches to images and micro-vm tabs headlessly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tui-proj")?
+        std.sys.write_text("/tui-proj/index.js", "ok")?
+        std.sys.write_text("/tui-proj/Vesselfile", """
+vessel "1"
+compress zstd
+stage runtime {
+    from "scratch"
+    copy "." "/app"
+}
+""")?
+        let store = vessel.store.Store.init("/tui-store")?
+        let spec = vessel.build.parse_buildfile("Vesselfile", std.sys.Fs.read_text("/tui-proj/Vesselfile")?)?
+        let _ = vessel.build.build_image(store, spec, "/tui-proj", vessel.build.BuildOptions { tag: "tui-app:v1" })?
+
+        let state = load_tui_state("/tui-store")
+        let app = tui.TestApp.new<TuiMsg>(100, 28)
+        app.draw { mut v => draw_tui(state, mut v) }
+        assert app.contains("VESSEL")
+        assert app.contains("Images: 1")
+
+        let _ = update_tui(mut state, .TabImages)
+        app.draw { mut v => draw_tui(state, mut v) }
+        assert app.contains("tui-app:v1")
+
+        let _ = update_tui(mut state, .TabVm)
+        app.draw { mut v => draw_tui(state, mut v) }
+        assert app.contains("APPLE SILICON MICRO-VM")
     }
 }

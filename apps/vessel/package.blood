@@ -1,8 +1,9 @@
-/// Vessel CLI binary: build, analyze, images, inspect, unpack, create, ps, rm, prune, dedup, vm, init.
+/// Vessel CLI + interactive `pkg/tui` terminal dashboard.
 Package {
     name: "vessel"
     src: "src"
     entry: "vessel.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "vessel.oci", caps: [] }
         Dep { name: "vessel.store", caps: [.Fs] }
@@ -10,5 +11,8 @@ Package {
         Dep { name: "vessel.registry", caps: [.Fs] }
         Dep { name: "vessel.runtime", caps: [.Fs, .Process] }
         Dep { name: "vessel.compose", caps: [.Fs, .Process] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
 }

@@ -1,0 +1,143 @@
+/// Vessel Desktop main shell, sidebar router, state updater, and native window entry point.
+namespace vessel.ui
+
+/// Renders the Vessel Desktop window shell (left navigation sidebar + active view).
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let p = make_palette(mut v)
+    v.row("shell", ui.Box { w: .Fill, h: .Fill, style: p.bg }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 8.0, style: p.sidebar }) { mut v =>
+            v.text("brand", "VESSEL DESKTOP", p.title)
+            v.text("sub", "Pure Blood Container UI", p.muted)
+            v.button_styled("nav-ov", "Overview", if s.tab == .Overview { p.nav_active } else { p.nav_idle }, .SelectTab(.Overview))
+            v.button_styled("nav-ct", "Containers (${s.containers.len()})", if s.tab == .Containers { p.nav_active } else { p.nav_idle }, .SelectTab(.Containers))
+            v.button_styled("nav-im", "Images (${s.images.len()})", if s.tab == .Images { p.nav_active } else { p.nav_idle }, .SelectTab(.Images))
+            v.button_styled("nav-vm", "Micro-VM", if s.tab == .MicroVm { p.nav_active } else { p.nav_idle }, .SelectTab(.MicroVm))
+            v.space()
+            v.button_styled("nav-quit", "Quit", p.nav_idle, .Quit)
+        }
+
+        v.col("content", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(24.0), gap: 12.0 }) { mut v =>
+            match s.tab {
+                .Overview => draw_overview(s, p, mut v),
+                .Containers => draw_containers(s, p, mut v),
+                .Images => draw_images(s, p, mut v),
+                .MicroVm => draw_vm(s, p, mut v),
+            }
+        }
+    }
+}
+
+/// Handles interactive user events and mutates local Vessel state / disk store.
+pub fn handle_msg(mut s: AppState, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match msg {
+        .SelectTab(t) => { s.tab = t },
+        .Refresh => {
+            s = load_app_state(s.root, s.tab)
+            s.status_banner = "Refreshed (${s.images.len()} images, ${s.containers.len()} containers)"
+        },
+        .PruneBlobs => {
+            if (try vessel.store.Store.init(s.root)).ok() is .Some(store) {
+                if (try store.gc()).ok() is .Some(rep) {
+                    s = load_app_state(s.root, s.tab)
+                    s.status_banner = "Pruned ${rep.blobs_removed} blob(s), reclaimed ${fmt_bytes(rep.bytes_reclaimed)}"
+                }
+            }
+        },
+        .SelectContainer(idx) => {
+            if idx < s.containers.len() {
+                s.selected_container = .Some(idx)
+                if (try vessel.runtime.ContainerManager.init(s.root)).ok() is .Some(mgr) {
+                    s.selected_logs = (try mgr.read_logs(s.containers[idx].id)).ok() ?? ""
+                }
+            }
+        },
+        .StartContainer(idx) => {
+            if idx < s.containers.len() {
+                let cid = s.containers[idx].id.clone()
+                if (try vessel.runtime.ContainerManager.init(s.root)).ok() is .Some(mgr) {
+                    if (try mgr.mark_running(cid, 1)).is_ok() {
+                        s = load_app_state(s.root, s.tab)
+                        s.status_banner = "Started container '$cid'"
+                    } else {
+                        s.status_banner = "Could not start container '$cid'"
+                    }
+                }
+            }
+        },
+        .StopContainer(idx) => {
+            if idx < s.containers.len() {
+                let cid = s.containers[idx].id.clone()
+                if (try vessel.runtime.ContainerManager.init(s.root)).ok() is .Some(mgr) {
+                    if (try mgr.mark_stopped(cid, 0)).is_ok() {
+                        s = load_app_state(s.root, s.tab)
+                        s.status_banner = "Stopped container '$cid'"
+                    } else {
+                        s.status_banner = "Could not stop container '$cid'"
+                    }
+                }
+            }
+        },
+        .RemoveContainer(idx) => {
+            if idx < s.containers.len() {
+                let cid = s.containers[idx].id.clone()
+                if (try vessel.runtime.ContainerManager.init(s.root)).ok() is .Some(mgr) {
+                    if (try mgr.remove(cid, true)).is_ok() {
+                        s = load_app_state(s.root, s.tab)
+                        s.status_banner = "Removed container '$cid'"
+                    } else {
+                        s.status_banner = "Could not remove container '$cid'"
+                    }
+                }
+            }
+        },
+        .RemoveImage(idx) => {
+            if idx < s.images.len() {
+                let tag = s.images[idx].tag.clone()
+                if (try vessel.store.Store.init(s.root)).ok() is .Some(store) {
+                    if (try store.remove_tag(tag)).is_ok() {
+                        s = load_app_state(s.root, s.tab)
+                        s.status_banner = "Untagged image '$tag'"
+                    } else {
+                        s.status_banner = "Could not untag '$tag'"
+                    }
+                }
+            }
+        },
+        .ToggleBalloon => { s.vm_cfg.balloon_enabled = !s.vm_cfg.balloon_enabled },
+        .IncVmCpus => { if s.vm_cfg.cpus < 16 { s.vm_cfg.cpus += 1 } },
+        .DecVmCpus => { if s.vm_cfg.cpus > 1 { s.vm_cfg.cpus -= 1 } },
+        .CycleVmMem => {
+            s.vm_cfg.memory_mib = if s.vm_cfg.memory_mib <= 512 { 1024 }
+            else if s.vm_cfg.memory_mib <= 1024 { 2048 }
+            else { 512 }
+        },
+        .SaveVm => {
+            if (try vessel.runtime.save_vm_config(s.root, s.vm_cfg)).ok() is .Some(p) {
+                s.status_banner = "Saved Micro-VM config to $p"
+            }
+        },
+        .Quit => cmds.quit(),
+    }
+}
+
+priv fn store_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("VESSEL_ROOT") {
+        .Some(v) => if v.is_empty() { ".vessel-data" } else { v },
+        .None => ".vessel-data",
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let root = store_root()
+        let state = load_app_state(root, .Overview)
+        ui.app.run(
+            "Vessel Desktop",
+            1080.0,
+            680.0,
+            move state,
+            { s, mut v => draw_app(s, mut v) },
+            { mut s, move msg, mut cmds => handle_msg(mut s, msg, mut cmds) },
+        )
+    }
+}

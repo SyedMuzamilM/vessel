@@ -7,5 +7,6 @@ bin/
 *.dylib
 .vessel-data/
 /vessel
+/vessel-ui
 /vesseld
 /vessel-init

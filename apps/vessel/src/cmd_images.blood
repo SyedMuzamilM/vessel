@@ -1,0 +1,139 @@
+/// Image & CAS store commands: `images`, `inspect`, `tag`, `rmi`, `unpack`, `prune`, `dedup`.
+namespace vessel
+
+/// Implements `vessel images`.
+pub fn cmd_images(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let tags = store.list_tags() catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    if tags.is_empty() {
+        println("No local images. Run `vessel build -t myimg:v1 .` to build one.")
+        return 0
+    }
+    println("TAG                  DIGEST          LAYERS  SIZE")
+    for t in tags {
+        let short_d = if t.digest.len() >= 19 { t.digest[7..19].clone() } else { t.digest.clone() }
+        if (try store.get_manifest(t.digest)).ok() is .Some((_, m)) {
+            println("${t.tag}   ${short_d}    ${m.layers.len()}       ${format_bytes(m.total_layer_bytes())}")
+        } else {
+            println("${t.tag}   ${short_d}    ?       ?")
+        }
+    }
+    0
+}
+
+/// Implements `vessel inspect <image>`.
+pub fn cmd_inspect(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel inspect <tag|digest>")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let (digest, manifest) = store.get_manifest(args[0]) catch {
+        e => { std.sys.Stdio.eprintln("inspect error: $e"); return 1 },
+    }
+    let cfg = store.get_config(manifest) catch {
+        e => { std.sys.Stdio.eprintln("config error: $e"); return 1 },
+    }
+    println("Image:       ${args[0]}")
+    println("Digest:      $digest")
+    println("Platform:    ${cfg.os}/${cfg.architecture}")
+    println("Workdir:     ${cfg.config.working_dir}")
+    println("User:        ${cfg.config.user}")
+    println("Entrypoint:  ${std.text.join(cfg.config.entrypoint, " ")}")
+    println("Cmd:         ${std.text.join(cfg.config.cmd, " ")}")
+    println("Total Size:  ${format_bytes(manifest.total_layer_bytes())} across ${manifest.layers.len()} layer(s)")
+    for i in 0..manifest.layers.len() {
+        let l = manifest.layers[i]
+        let codec = vessel.oci.compression_of_media_type(l.media_type)
+        println("  Layer $i: ${l.digest} (${format_bytes(l.size)}, ${codec})")
+    }
+    0
+}
+
+/// Implements `vessel tag <src> <dst>`.
+pub fn cmd_tag(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: vessel tag <source-image> <new-tag>")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let (_, manifest) = store.get_manifest(args[0]) catch {
+        e => { std.sys.Stdio.eprintln("tag error: $e"); return 1 },
+    }
+    let desc = store.put_manifest(args[1], manifest) catch {
+        e => { std.sys.Stdio.eprintln("tag error: $e"); return 1 },
+    }
+    println("Tagged ${args[1]} -> ${desc.digest}")
+    0
+}
+
+/// Implements `vessel rmi <tag>`.
+pub fn cmd_rmi(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel rmi <tag>")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let removed = store.remove_tag(args[0]) catch {
+        e => { std.sys.Stdio.eprintln("rmi error: $e"); return 1 },
+    }
+    if !removed {
+        std.sys.Stdio.eprintln("error: image tag not found: ${args[0]}")
+        return 1
+    }
+    println("Untagged ${args[0]} (run `vessel prune` to reclaim unreferenced blobs)")
+    0
+}
+
+/// Implements `vessel unpack <image> <dest-dir>`.
+pub fn cmd_unpack(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: vessel unpack <image> <dest-dir>")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let rep = store.unpack_image(args[0], args[1]) catch {
+        e => { std.sys.Stdio.eprintln("unpack error: $e"); return 1 },
+    }
+    println("Unpacked ${args[0]} -> ${args[1]} (${rep.layers_applied} layers, ${rep.files_written} files, ${rep.whiteouts_applied} whiteouts)")
+    0
+}
+
+/// Implements `vessel prune`.
+pub fn cmd_prune(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let rep = store.gc() catch {
+        e => { std.sys.Stdio.eprintln("gc error: $e"); return 1 },
+    }
+    println("Pruned ${rep.blobs_removed} unreferenced blob(s), reclaimed ${format_bytes(rep.bytes_reclaimed)} (${rep.blobs_kept} kept)")
+    0
+}
+
+/// Implements `vessel dedup`.
+pub fn cmd_dedup(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let rep = store.analyze_dedup() catch {
+        e => { std.sys.Stdio.eprintln("dedup error: $e"); return 1 },
+    }
+    println("FastCDC Content-Defined Deduplication Report:")
+    println("  Total Raw Layer Bytes: ${format_bytes(rep.total_bytes)} (${rep.total_chunks} chunks)")
+    println("  Unique Chunk Bytes:    ${format_bytes(rep.unique_bytes)} (${rep.unique_chunks} chunks)")
+    println("  Dedup Savings:         ${rep.savings_percent()}%")
+    0
+}

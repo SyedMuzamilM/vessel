@@ -1,0 +1,74 @@
+/// Frame-scoped dark design tokens and reusable card/badge styles for Vessel Desktop.
+namespace vessel.ui
+
+/// Interned style handles built once per frame for `draw_app`.
+@derive(Copy)
+pub struct Palette {
+    pub bg: ui.StyleId,
+    pub sidebar: ui.StyleId,
+    pub card: ui.StyleId,
+    pub row_card: ui.StyleId,
+    pub log_box: ui.StyleId,
+    pub title: ui.StyleId,
+    pub h2: ui.StyleId,
+    pub body: ui.StyleId,
+    pub muted: ui.StyleId,
+    pub metric: ui.StyleId,
+    pub badge_ok: ui.StyleId,
+    pub badge_idle: ui.StyleId,
+    pub nav_active: ui.StyleId,
+    pub nav_idle: ui.StyleId,
+}
+
+/// Interns the dark desktop palette on `v` for the current frame.
+pub fn make_palette(mut v: ui.View<Msg>) -> Palette {
+    let dark_bg = ui.Color.srgb(15u8, 17u8, 22u8, 1.0)
+    let sidebar_bg = ui.Color.srgb(20u8, 23u8, 30u8, 1.0)
+    let card_bg = ui.Color.srgb(26u8, 30u8, 40u8, 1.0)
+    let row_bg = ui.Color.srgb(32u8, 37u8, 49u8, 1.0)
+    let border_c = ui.Color.srgb(48u8, 56u8, 72u8, 1.0)
+    let accent_bg = ui.Color.srgb(46u8, 114u8, 235u8, 1.0)
+    let green_bg = ui.Color.srgb(26u8, 86u8, 56u8, 1.0)
+    let fg = ui.Color.srgb(236u8, 240u8, 248u8, 1.0)
+    let muted_fg = ui.Color.srgb(148u8, 160u8, 182u8, 1.0)
+
+    Palette {
+        bg: v.style(ui.Style { bg: .Some(dark_bg) }),
+        sidebar: v.style(ui.Style {
+            bg: .Some(sidebar_bg),
+            pad: ui.Insets.all(16.0),
+            border_w: 1.0,
+            border: .Some(border_c),
+        }),
+        card: v.style(ui.Style {
+            bg: .Some(card_bg),
+            pad: ui.Insets.all(16.0),
+            radius: 10.0,
+            border_w: 1.0,
+            border: .Some(border_c),
+        }),
+        row_card: v.style(ui.Style {
+            bg: .Some(row_bg),
+            pad: ui.Insets.all(12.0),
+            radius: 8.0,
+            border_w: 1.0,
+            border: .Some(border_c),
+        }),
+        log_box: v.style(ui.Style {
+            bg: .Some(sidebar_bg),
+            pad: ui.Insets.all(12.0),
+            radius: 8.0,
+            border_w: 1.0,
+            border: .Some(border_c),
+        }),
+        title: v.style(ui.Style { color: .Some(fg), font: ui.Font { scale: 1.45, face: ui.FACE_SEMIBOLD } }),
+        h2: v.style(ui.Style { color: .Some(fg), font: ui.Font { scale: 1.15, face: ui.FACE_SEMIBOLD } }),
+        body: v.style(ui.Style { color: .Some(fg) }),
+        muted: v.style(ui.Style { color: .Some(muted_fg) }),
+        metric: v.style(ui.Style { color: .Some(fg), font: ui.Font { scale: 1.7, face: ui.FACE_SEMIBOLD } }),
+        badge_ok: v.style(ui.Style { bg: .Some(green_bg), color: .Some(fg), pad: ui.Insets.all(6.0), radius: 6.0 }),
+        badge_idle: v.style(ui.Style { bg: .Some(row_bg), color: .Some(muted_fg), pad: ui.Insets.all(6.0), radius: 6.0 }),
+        nav_active: v.style(ui.Style { bg: .Some(accent_bg), color: .Some(fg), pad: ui.Insets.all(10.0), radius: 8.0 }),
+        nav_idle: v.style(ui.Style { bg: .Some(sidebar_bg), color: .Some(muted_fg), pad: ui.Insets.all(10.0), radius: 8.0 }),
+    }
+}

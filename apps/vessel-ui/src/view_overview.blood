@@ -1,0 +1,44 @@
+/// Overview dashboard view for Vessel Desktop.
+namespace vessel.ui
+
+priv struct KpiCard {
+    pub key: str,
+    pub label: str,
+    pub val: str,
+    pub sub: str,
+}
+
+priv fn draw_kpi_card(mut v: ui.View<Msg>, card: KpiCard, p: Palette) {
+    v.col(card.key, ui.Box { w: .Fill, gap: 6.0, style: p.card }) { mut v =>
+        v.text("lbl", card.label, p.muted)
+        v.text("val", card.val, p.metric)
+        v.text("sub", card.sub, p.muted)
+    }
+}
+
+/// Renders the Overview KPI dashboard and quick actions.
+pub fn draw_overview(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.col("overview", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
+        v.row("ov-head", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.text("ov-title", "Vessel Engine Overview", p.title)
+            v.space()
+            v.button_styled("ov-refresh", "Refresh", p.nav_idle, .Refresh)
+            v.button_styled("ov-prune", "Prune CAS", p.nav_active, .PruneBlobs)
+        }
+
+        v.row("kpis", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            draw_kpi_card(mut v, KpiCard { key: "kpi-img", label: "OCI Images", val: "${s.images.len()}", sub: "${fmt_bytes(s.total_image_bytes)} stored" }, p)
+            draw_kpi_card(mut v, KpiCard { key: "kpi-ctr", label: "Containers", val: "${s.running_count} / ${s.containers.len()}", sub: "running / total" }, p)
+            draw_kpi_card(mut v, KpiCard { key: "kpi-dedup", label: "FastCDC Dedup", val: "${s.dedup_savings_pct}%", sub: "chunk-level savings" }, p)
+            draw_kpi_card(mut v, KpiCard { key: "kpi-vm", label: "Micro-VM", val: "${s.vm_cfg.cpus} vCPU", sub: "${s.vm_cfg.memory_mib} MiB cap" }, p)
+        }
+
+        v.col("ov-info", ui.Box { w: .Fill, gap: 8.0, style: p.card }) { mut v =>
+            v.text("arch-h", "Pure-Blood Container Stack", p.h2)
+            v.text("arch-1", "Storage:    OCI CAS at ${s.root} (atomic SHA-256 blobs + BLAKE3 step cache)", p.body)
+            v.text("arch-2", "Buildfiles: Native Vesselfile (Zstd + squash + limits) & compatible Dockerfile", p.body)
+            v.text("arch-3", "Isolation:  Linux namespaces + cgroups v2 + arm64/x86_64 cBPF seccomp + Apple Silicon Micro-VM", p.body)
+            v.text("arch-4", "Status:     ${s.status_banner}", p.muted)
+        }
+    }
+}

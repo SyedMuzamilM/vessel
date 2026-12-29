@@ -1,4 +1,4 @@
-/// Vessel — Pure-Blood OCI Container Engine, Build DAG & Micro-VM Runtime.
+/// Vessel — Pure-Blood OCI Container Engine, Build DAG, Compose, TUI & Native Desktop GUI.
 Workspace {
     members: [
         "packages/oci-spec",
@@ -8,5 +8,6 @@ Workspace {
         "packages/runtime-core",
         "packages/compose-engine",
         "apps/vessel",
+        "apps/vessel-ui",
     ]
 }

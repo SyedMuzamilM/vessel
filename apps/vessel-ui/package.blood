@@ -1,0 +1,17 @@
+/// Vessel Desktop — Native GPU-accelerated container & micro-VM dashboard built with Blood `pkg/ui`.
+Package {
+    name: "vessel.ui"
+    src: "src"
+    entry: "vessel.ui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "vessel.oci", caps: [] }
+        Dep { name: "vessel.store", caps: [.Fs] }
+        Dep { name: "vessel.build", caps: [.Fs] }
+        Dep { name: "vessel.runtime", caps: [.Fs, .Process] }
+        Dep { name: "vessel.compose", caps: [.Fs, .Process] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

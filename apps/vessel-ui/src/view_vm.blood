@@ -1,0 +1,41 @@
+/// Apple Silicon Virtualization.framework micro-VM settings view for Vessel Desktop.
+namespace vessel.ui
+
+/// Renders the Micro-VM hardware & boot configuration view.
+pub fn draw_vm(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.col("vm-view", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        v.row("vm-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("vm-title", "Apple Silicon Linux Micro-VM", p.title)
+            v.space()
+            v.button_styled("vm-save", "Save Config & Entitlements", p.nav_active, .SaveVm)
+        }
+
+        v.col("vm-card", ui.Box { w: .Fill, gap: 12.0, style: p.card }) { mut v =>
+            v.row("vm-cpu-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("cpu-l", "vCPUs: ${s.vm_cfg.cpus}", p.h2)
+                v.space()
+                v.button_styled("cpu-dec", "-1 CPU", p.nav_idle, .DecVmCpus)
+                v.button_styled("cpu-inc", "+1 CPU", p.nav_idle, .IncVmCpus)
+            }
+            v.row("vm-mem-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("mem-l", "Dynamic Memory Ceiling: ${s.vm_cfg.memory_mib} MiB", p.h2)
+                v.space()
+                v.button_styled("mem-cyc", "Cycle 512 / 1024 / 2048 MiB", p.nav_idle, .CycleVmMem)
+            }
+            v.row("vm-bal-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                let bal_text = if s.vm_cfg.balloon_enabled { "Enabled (reclaims idle RAM)" } else { "Disabled" }
+                v.text("bal-l", "Virtio-Balloon Memory Reclaim: $bal_text", p.body)
+                v.space()
+                v.button_styled("bal-tog", "Toggle Balloon", p.nav_idle, .ToggleBalloon)
+            }
+        }
+
+        v.col("vm-boot", ui.Box { w: .Fill, gap: 6.0, style: p.log_box }) { mut v =>
+            v.text("boot-h", "Direct Kernel Boot (Zero BIOS/GRUB, ~200ms target)", p.h2)
+            v.text("boot-k", "Kernel:    ${s.vm_cfg.kernel_path}", p.body)
+            v.text("boot-i", "Initramfs: ${s.vm_cfg.initrd_path} (static Blood PID 1)", p.body)
+            v.text("boot-v", "Vsock:     port ${s.vm_cfg.vsock_port}", p.body)
+            v.text("boot-c", "Cmdline:   ${s.vm_cfg.kernel_cmdline()}", p.muted)
+        }
+    }
+}

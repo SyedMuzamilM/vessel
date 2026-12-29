@@ -1,0 +1,145 @@
+/// State model and local store loader for Vessel Desktop (`pkg/ui`).
+namespace vessel.ui
+
+/// Active sidebar section in Vessel Desktop.
+@derive(Copy, Eq, Show)
+pub enum NavTab {
+    Overview,
+    Containers,
+    Images,
+    MicroVm,
+}
+
+/// Interactive UI messages dispatched by buttons, switches, and keyboard shortcuts.
+@derive(Copy, Eq)
+pub enum Msg {
+    SelectTab(NavTab),
+    Refresh,
+    PruneBlobs,
+    StartContainer(u64),
+    StopContainer(u64),
+    RemoveContainer(u64),
+    SelectContainer(u64),
+    RemoveImage(u64),
+    ToggleBalloon,
+    IncVmCpus,
+    DecVmCpus,
+    CycleVmMem,
+    SaveVm,
+    Quit,
+}
+
+/// Display row for a locally stored OCI image.
+pub struct ImageItem {
+    pub tag: str,
+    pub short_digest: str,
+    pub layers: u64,
+    pub size_bytes: u64,
+    pub size_label: str,
+    pub codec_label: str,
+}
+
+/// Display row for a local container bundle.
+pub struct ContainerItem {
+    pub id: str,
+    pub image: str,
+    pub state: vessel.runtime.ContainerState,
+    pub isolation: vessel.oci.IsolationMode,
+    pub ports_label: str,
+    pub mem_label: str,
+    pub compose_label: str,
+}
+
+/// Full reactive state for Vessel Desktop.
+pub struct AppState {
+    pub root: str,
+    pub tab: NavTab = .Overview,
+    pub images: Vec<ImageItem> = [],
+    pub containers: Vec<ContainerItem> = [],
+    pub selected_container: Option<u64> = .None,
+    pub selected_logs: str = "",
+    pub total_image_bytes: u64 = 0,
+    pub dedup_savings_pct: u64 = 0,
+    pub running_count: u64 = 0,
+    pub vm_cfg: vessel.runtime.MicroVmConfig = vessel.runtime.MicroVmConfig.default_apple_silicon(),
+    pub status_banner: str = "Ready — Pure-Blood OCI Engine & Micro-VM Supervisor",
+}
+
+/// Formats byte counts cleanly for desktop UI badges.
+pub fn fmt_bytes(n: u64) -> str {
+    if n >= 1_048_576 {
+        let mb = n / 1_048_576
+        let tenths = ((n % 1_048_576) * 10) / 1_048_576
+        "${mb}.${tenths} MiB"
+    } else if n >= 1024 {
+        let kb = n / 1024
+        let tenths = ((n % 1024) * 10) / 1024
+        "${kb}.${tenths} KiB"
+    } else {
+        "${n} B"
+    }
+}
+
+/// Loads all local images, containers, logs, dedup stats, and VM config from `root`.
+pub fn load_app_state(root: str, prev_tab: NavTab) -> AppState needs { std.sys.Fs } {
+    let st = AppState { root: root.clone(), tab: prev_tab }
+    if (try vessel.store.Store.init(root)).ok() is .Some(store) {
+        if (try store.list_tags()).ok() is .Some(tags) {
+            for t in tags {
+                let sd = if t.digest.len() >= 19 { t.digest[7..19].clone() } else { t.digest.clone() }
+                if (try store.get_manifest(t.digest)).ok() is .Some((_, m)) {
+                    let sz = m.total_layer_bytes()
+                    st.total_image_bytes += sz
+                    let codec_s = if m.layers.is_empty() {
+                        "none"
+                    } else {
+                        "${vessel.oci.compression_of_media_type(m.layers[0].media_type)}"
+                    }
+                    st.images.push(ImageItem {
+                        tag: t.tag.clone(),
+                        short_digest: sd,
+                        layers: m.layers.len(),
+                        size_bytes: sz,
+                        size_label: fmt_bytes(sz),
+                        codec_label: codec_s,
+                    })
+                }
+            }
+        }
+        if (try store.analyze_dedup()).ok() is .Some(rep) {
+            st.dedup_savings_pct = rep.savings_percent()
+        }
+    }
+
+    if (try vessel.runtime.ContainerManager.init(root)).ok() is .Some(mgr) {
+        if (try mgr.list()).ok() is .Some(cs) {
+            for c in cs {
+                if c.state == .Running { st.running_count += 1 }
+                let ports = if c.ports.is_empty() { "-" } else { std.text.join(c.ports, ", ") }
+                let mem = if c.limits.memory_bytes == 0 { "unlimited" } else { fmt_bytes(c.limits.memory_bytes) }
+                let comp = if c.compose_project.is_empty() { "-" } else { "${c.compose_project}/${c.compose_service}" }
+                st.containers.push(ContainerItem {
+                    id: c.id.clone(),
+                    image: c.image.clone(),
+                    state: c.state,
+                    isolation: c.isolation,
+                    ports_label: ports,
+                    mem_label: mem,
+                    compose_label: comp,
+                })
+            }
+            if !st.containers.is_empty() {
+                st.selected_container = .Some(0)
+                st.selected_logs = (try mgr.read_logs(st.containers[0].id)).ok() ?? ""
+            }
+        }
+    }
+
+    let vm_path = std.path.join(std.path.join(root, "vm"), "config.json")
+    if (try std.sys.Fs.read_text(vm_path)).ok() is .Some(txt) {
+        if (try std.json.decode<vessel.runtime.MicroVmConfig>(txt)).ok() is .Some(loaded_vm) {
+            st.vm_cfg = loaded_vm
+        }
+    }
+    st
+}

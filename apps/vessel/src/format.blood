@@ -1,0 +1,100 @@
+/// Shared CLI formatting, help text, and build/compose file discovery helpers.
+namespace vessel
+
+pub const VESSEL_VERSION: str = "0.2.0"
+
+/// Writes a line to stdout, reporting write errors to stderr.
+pub fn println(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${msg}\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("vessel: stdout write failed"),
+    }
+}
+
+/// Resolves the Vessel data store root (`$VESSEL_ROOT` or `.vessel-data`).
+pub fn default_store_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("VESSEL_ROOT") {
+        .Some(v) => if v.is_empty() { ".vessel-data" } else { v },
+        .None => ".vessel-data",
+    }
+}
+
+/// Formats a byte count into human-readable B / KiB / MiB text.
+pub fn format_bytes(n: u64) -> str {
+    if n >= 1_048_576 {
+        let mb = n / 1_048_576
+        let tenths = ((n % 1_048_576) * 10) / 1_048_576
+        "${mb}.${tenths} MiB"
+    } else if n >= 1024 {
+        let kb = n / 1024
+        let tenths = ((n % 1024) * 10) / 1024
+        "${kb}.${tenths} KiB"
+    } else {
+        "${n} B"
+    }
+}
+
+/// Locates `Vesselfile`, `Dockerfile`, or `Containerfile` in `context_dir` unless `explicit` is set.
+pub fn find_buildfile(context_dir: str, explicit: str) -> str needs { std.sys.Fs } fails { std.NotFound } {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    let candidates: Vec<str> = ["Vesselfile", "Dockerfile", "Containerfile"]
+    for name in candidates {
+        let p = std.path.join(context_dir, name)
+        if (try std.sys.Fs.exists(p)).ok() == .Some(true) {
+            return p
+        }
+    }
+    fail std.NotFound {}
+}
+
+/// Locates `vessel-compose.yaml`, `compose.yaml`, `compose.yml`, or `docker-compose.yml`.
+pub fn find_compose_file(dir: str, explicit: str) -> str needs { std.sys.Fs } fails { std.NotFound } {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    let candidates: Vec<str> = ["vessel-compose.yaml", "compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"]
+    for name in candidates {
+        let p = std.path.join(dir, name)
+        if (try std.sys.Fs.exists(p)).ok() == .Some(true) {
+            return p
+        }
+    }
+    fail std.NotFound {}
+}
+
+/// Prints the main CLI help screen.
+pub fn print_help() needs { std.sys.Stdio } {
+    println("Vessel ${VESSEL_VERSION} — Pure-Blood OCI Container Engine, Compose, TUI & Desktop GUI")
+    println("")
+    println("USAGE:")
+    println("  vessel <command> [options]")
+    println("")
+    println("BUILD & IMAGES:")
+    println("  init [--dockerfile]           Scaffold an optimized Vesselfile (or Dockerfile) + .vesselignore")
+    println("  analyze [-f <file>]           Inspect multi-stage DAG, pruned stages, and size/security advice")
+    println("  build [opts] [context]        Build an OCI image (-f, -t, --target, --zstd|--gzip, --squash, --no-cache)")
+    println("  images                        List locally stored OCI images")
+    println("  inspect <image>               Inspect OCI manifest, config, and layer breakdown")
+    println("  tag <src> <dst>               Create a new tag pointing at an existing local image")
+    println("  rmi <tag>                     Remove a local image tag")
+    println("  unpack <image> <dest-dir>     Unpack OCI layers (with whiteouts) into a directory")
+    println("  prune                         Mark-and-sweep GC reclaiming unused CAS blobs")
+    println("  dedup                         Run FastCDC content-defined chunking deduplication report")
+    println("")
+    println("CONTAINERS:")
+    println("  create [opts] <image> [cmd]   Create an OCI bundle (--name, --memory, --cpu, --pids, --isolate)")
+    println("  run [opts] <image> [cmd]      Create and run a container (-e K=V, -p H:C, --rm, --name, --memory, --cpu)")
+    println("  start <id> | stop <id>        Start or stop a container")
+    println("  exec <id> <cmd...>            Run a command inside a container bundle")
+    println("  logs <id>                     Print captured stdout/stderr logs for a container")
+    println("  ps                            List containers")
+    println("  rm [--force] <id>             Remove a container bundle")
+    println("")
+    println("COMPOSE, MICRO-VM & UI:")
+    println("  compose up|down|ps|config     Orchestrate multi-service docker-compose.yml / compose.yaml stacks")
+    println("  vm init | config              Initialize or display Apple Silicon Virtualization.framework micro-VM")
+    println("  tui                           Launch the interactive Blood pkg/tui terminal dashboard")
+    println("  gui                           Launch the Vessel Desktop native Blood pkg/ui application")
+    println("  version                       Print Vessel version")
+}

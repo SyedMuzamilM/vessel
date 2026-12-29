@@ -1,0 +1,47 @@
+/// Micro-VM (`vessel vm`) and native Desktop GUI launcher (`vessel gui`).
+namespace vessel
+
+/// Implements `vessel vm init | config`.
+pub fn cmd_vm(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sub = if args.is_empty() { "config" } else { args[0].clone() }
+    let cfg = vessel.runtime.MicroVmConfig.default_apple_silicon()
+    if sub == "init" {
+        let p = vessel.runtime.save_vm_config(root, cfg) catch {
+            e => { std.sys.Stdio.eprintln("vm init error: $e"); return 1 },
+        }
+        println("Initialized Apple Silicon micro-VM config at $p")
+        println("  Kernel cmdline: ${cfg.kernel_cmdline()}")
+        println("  Entitlements:   ${std.path.join(std.path.join(root, "vm"), "entitlements.plist")}")
+        return 0
+    }
+    println("Vessel Micro-VM (Apple Virtualization.framework):")
+    println("  CPUs:         ${cfg.cpus}")
+    println("  Memory cap:   ${cfg.memory_mib} MiB (virtio-balloon: ${cfg.balloon_enabled})")
+    println("  Kernel:       ${cfg.kernel_path}")
+    println("  Initramfs:    ${cfg.initrd_path}")
+    println("  Vsock port:   ${cfg.vsock_port}")
+    println("  Cmdline:      ${cfg.kernel_cmdline()}")
+    0
+}
+
+/// Implements `vessel gui` — launches the compiled `vessel-ui` native Blood `pkg/ui` desktop app.
+pub fn cmd_gui(root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let gui_bin = "./vessel-ui"
+    let has_bin = (try std.sys.Fs.exists(gui_bin)).ok() == .Some(true)
+    if !has_bin {
+        println("Vessel Desktop GUI binary (`./vessel-ui`) is not built yet.")
+        println("Build it once with: blood build vessel.ui.main -o ./vessel-ui")
+        println("Then run: vessel gui  (or ./vessel-ui)")
+        return 1
+    }
+    let cmd = std.sys.command(gui_bin)
+    cmd.env = .Some(["VESSEL_ROOT=${root}"])
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return 1,
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed launching $gui_bin")
+            return 1
+        },
+    }
+    0
+}
