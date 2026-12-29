@@ -1,0 +1,11 @@
+.blood/
+target/
+bin/
+.DS_Store
+*.o
+*.a
+*.dylib
+.vessel-data/
+/vessel
+/vesseld
+/vessel-init
