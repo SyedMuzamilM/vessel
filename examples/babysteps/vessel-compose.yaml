@@ -1,0 +1,38 @@
+name: babysteps
+
+services:
+  api:
+    container_name: babysteps-api
+    image: babystepsorg/api:vessel
+    build:
+      context: /Users/syedmuzamilm/work/babysteps/server
+      dockerfile: /Users/syedmuzamilm/work/opensource/blood-thig/docker/examples/babysteps/api.Vesselfile
+    ports:
+      - '8080:8080'
+    environment:
+      - LOG_FORMAT=string
+      - PORT=8080
+    restart: unless-stopped
+    limits:
+      memory: 512m
+      cpu: 1.0
+      pids: 256
+
+  admin:
+    container_name: babysteps-admin
+    image: babystepsorg/admin:vessel
+    build:
+      context: /Users/syedmuzamilm/work/babysteps/server
+      dockerfile: /Users/syedmuzamilm/work/opensource/blood-thig/docker/examples/babysteps/admin.Vesselfile
+    ports:
+      - '3000:3000'
+    environment:
+      - LOG_FORMAT=string
+      - PORT=3000
+    depends_on:
+      - api
+    restart: unless-stopped
+    limits:
+      memory: 512m
+      cpu: 1.0
+      pids: 256

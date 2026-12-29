@@ -87,9 +87,15 @@ priv fn load_ignore_rules(context_dir: str) -> IgnoreRules needs { std.sys.Fs } 
     IgnoreRules {}
 }
 
+priv fn basename_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+}
+
 priv fn normalize_dest_path(workdir: str, dst: str, src_rel: str, single_file: bool) -> str {
-    let base_dst = if dst == "." || dst == "./" {
-        if workdir.is_empty() || workdir == "/" { "" } else { workdir.clone() }
+    let dst_is_dir = dst == "." || dst == "./" || dst.ends_with("/")
+    let raw_dst = if dst == "." || dst == "./" {
+        workdir.clone()
     } else if dst.starts_with("/") {
         dst.clone()
     } else if workdir.is_empty() || workdir == "/" {
@@ -97,16 +103,25 @@ priv fn normalize_dest_path(workdir: str, dst: str, src_rel: str, single_file: b
     } else {
         "${workdir}/${dst}"
     }
-    let trimmed_dst = if base_dst.starts_with("/") { base_dst[1..base_dst.len()].clone() } else { base_dst }
-    let trimmed_no_slash = if trimmed_dst.ends_with("/") { trimmed_dst[0..trimmed_dst.len() - 1].clone() } else { trimmed_dst.clone() }
+    let clean_dst = vessel.store.sanitize_tar_path(raw_dst) catch {
+        std.Malformed { .. } => raw_dst.clone(),
+    }
 
-    if single_file && !dst.ends_with("/") && !trimmed_no_slash.is_empty() {
-        return trimmed_no_slash
+    let combined = if single_file {
+        if dst_is_dir {
+            let base = basename_of(src_rel)
+            if clean_dst.is_empty() { base } else { "${clean_dst}/${base}" }
+        } else if !clean_dst.is_empty() {
+            clean_dst
+        } else {
+            basename_of(src_rel)
+        }
+    } else {
+        if clean_dst.is_empty() { src_rel.clone() } else { "${clean_dst}/${src_rel}" }
     }
-    if trimmed_no_slash.is_empty() {
-        return src_rel.clone()
+    vessel.store.sanitize_tar_path(combined) catch {
+        std.Malformed { .. } => combined,
     }
-    "${trimmed_no_slash}/${src_rel}"
 }
 
 priv fn read_context_selection(

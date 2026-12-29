@@ -1,0 +1,76 @@
+# Vessel native buildfile for babysteps/server Admin (compare with apps/admin/Dockerfile)
+vessel "1"
+compress zstd
+squash true
+isolate container
+limits memory=512m cpu=1.0 pids=256
+
+stage base {
+    from "node:24.22.1-alpine"
+    env PNPM_HOME="/pnpm"
+    env PATH="/pnpm:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    workdir "/home"
+    run "corepack enable"
+}
+
+stage builder {
+    from "base"
+    cache "/pnpm/store"
+    env MONGOMS_DISABLE_POSTINSTALL="true"
+    env MMS_DOWNLOAD_DISABLE="true"
+
+    copy "package.json" "pnpm-lock.yaml" "pnpm-workspace.yaml" ".npmrc" "./"
+    copy "patches" "./patches"
+    copy "apps/admin/package.json" "./apps/admin/"
+    copy "packages/core/package.json" "./packages/core/"
+    copy "packages/db/package.json" "./packages/db/"
+    copy "packages/emails/package.json" "./packages/emails/"
+    copy "packages/storage/package.json" "./packages/storage/"
+
+    run "pnpm config set store-dir /pnpm/store && pnpm install --frozen-lockfile --ignore-scripts --filter admin..."
+
+    copy "tsconfig*.json" "./"
+    copy "apps/admin" "./apps/admin/"
+    copy "packages/core" "./packages/core/"
+    copy "packages/db" "./packages/db/"
+    copy "packages/emails" "./packages/emails/"
+    copy "packages/storage" "./packages/storage/"
+
+    run "pnpm --filter @babysteps/core build && pnpm --filter @babysteps/emails build && NODE_OPTIONS='--max-old-space-size=2048' pnpm --filter admin build"
+}
+
+stage prod-deps {
+    from "base"
+    cache "/pnpm/store"
+    env MONGOMS_DISABLE_POSTINSTALL="true"
+    env MMS_DOWNLOAD_DISABLE="true"
+
+    copy "package.json" "pnpm-lock.yaml" "pnpm-workspace.yaml" ".npmrc" "./"
+    copy "patches" "./patches"
+    copy --from=builder "/home/apps/admin/package.json" "./apps/admin/package.json"
+    copy --from=builder "/home/packages/core/package.json" "./packages/core/package.json"
+    copy --from=builder "/home/packages/db/package.json" "./packages/db/package.json"
+    copy --from=builder "/home/packages/emails/package.json" "./packages/emails/package.json"
+    copy --from=builder "/home/packages/storage/package.json" "./packages/storage/package.json"
+
+    run "pnpm config set store-dir /pnpm/store && pnpm install --prod --frozen-lockfile --ignore-scripts --filter admin... && find node_modules -type f ( -name '*.d.ts' -o -name '*.map' ) -delete"
+}
+
+stage runner {
+    from "node:24.22.1-alpine"
+    workdir "/home"
+    env NODE_ENV="production"
+    env PORT="3000"
+    env NODE_OPTIONS="--max-old-space-size=512 --max-semi-space-size=32"
+
+    copy --from=prod-deps "/home/package.json" "./package.json"
+    copy --from=prod-deps "/home/apps/admin/package.json" "./apps/admin/package.json"
+    copy --from=builder "/home/packages" "./packages"
+    copy --from=builder "/home/tsconfig.json" "./tsconfig.json"
+    copy --from=builder "/home/apps/admin" "./apps/admin"
+
+    workdir "/home/apps/admin"
+    expose 3000
+    user "node"
+    cmd ["node", "--import", "tsx", "src/server.ts"]
+}
