@@ -1,32 +1,39 @@
-/// Images inventory & CAS pruning view for Vessel Desktop.
+/// Editorial OCI Images inventory & CAS pruning view.
 namespace vessel.ui
 
-/// Renders the local OCI Images panel.
+/// Renders the local OCI Images table in `blood-lang.org` obsidian & crimson styling.
 pub fn draw_images(s: AppState, p: Palette, mut v: ui.View<Msg>) {
-    v.col("images-view", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+    v.col("images-view", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
         v.row("img-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-            v.text("img-title", "Local OCI Images (${s.images.len()})", p.title)
+            v.col("ih-t", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("ih-kick", "CONTENT-ADDRESSABLE STORE", p.kicker)
+                v.text("img-title", "Local OCI Images (${s.images.len()})", p.heading)
+            }
             v.space()
-            v.button_styled("img-refresh", "Refresh", p.nav_idle, .Refresh)
-            v.button_styled("img-prune", "Prune Unused Blobs", p.nav_active, .PruneBlobs)
+            v.button_styled("img-refresh", "Refresh", p.btn_ghost, .Refresh)
+            v.button_styled("img-prune", "Prune Unused Blobs", p.btn_primary, .PruneBlobs)
         }
 
+        v.rect("img-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+
         if s.images.is_empty() {
-            v.col("img-empty", ui.Box { w: .Fill, style: p.card, gap: 6.0 }) { mut v =>
-                v.text("e1", "No OCI images in ${s.root} yet.", p.h2)
-                v.text("e2", "Build one with: vessel build -t myapp:v1 .", p.muted)
+            v.col("img-empty", ui.Box { w: .Fill, style: p.sheet, gap: 8.0 }) { mut v =>
+                v.text("e1", "No OCI images stored at ${s.root}.", p.h2)
+                v.text("e2", "Run `vessel build -t myapp:v1 .` to build from a Vesselfile or Dockerfile.", p.ink_2)
             }
         } else {
             v.col("img-list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                 for i in 0..s.images.len() {
                     let img = s.images[i]
-                    v.row("img-row-${i}", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: p.row_card }) { mut v =>
-                        v.col("img-meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    let is_zstd = img.codec_label.contains("Zstd")
+                    v.row("img-row-${i}", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: p.row_band }) { mut v =>
+                        v.col("img-meta", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                             v.text("tag", img.tag, p.h2)
-                            v.text("sub", "sha256:${img.short_digest}  |  ${img.layers} layer(s)  |  ${img.codec_label}", p.muted)
+                            v.text("sub", "sha256:${img.short_digest}   |   ${img.layers} layer(s)", p.ink_2)
                         }
-                        v.text("sz", img.size_label, p.badge_idle)
-                        v.button_styled("rm-${i}", "Untag", p.nav_idle, .RemoveImage(i))
+                        v.text("codec", if is_zstd { "ZSTD" } else { "GZIP" }, if is_zstd { p.stamp_red } else { p.stamp_muted })
+                        v.text("sz", img.size_label, p.stamp_muted)
+                        v.button_styled("rm-${i}", "Untag", p.btn_ghost, .RemoveImage(i))
                     }
                 }
             }

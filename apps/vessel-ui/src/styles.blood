@@ -1,74 +1,148 @@
-/// Frame-scoped dark design tokens and reusable card/badge styles for Vessel Desktop.
+/// Authentic `blood-lang.org` editorial design tokens: obsidian `#090909`, crimson `#dc1f3a`, warm paper ink `#e3e1dd`.
 namespace vessel.ui
 
-/// Interned style handles built once per frame for `draw_app`.
-@derive(Copy)
+/// Interned style handles matching `blood-lang.org` (`--bs-ground`, `--bs-red`, `--bs-head-ink`, `--bs-ink-2`).
 pub struct Palette {
-    pub bg: ui.StyleId,
-    pub sidebar: ui.StyleId,
-    pub card: ui.StyleId,
-    pub row_card: ui.StyleId,
-    pub log_box: ui.StyleId,
-    pub title: ui.StyleId,
+    pub ground: ui.StyleId,
+    pub rail: ui.StyleId,
+    pub sheet: ui.StyleId,
+    pub code_sheet: ui.StyleId,
+    pub row_band: ui.StyleId,
+    pub rule: ui.StyleId,
+    pub crimson_rule: ui.StyleId,
+    pub wordmark: ui.StyleId,
+    pub kicker: ui.StyleId,
+    pub heading: ui.StyleId,
     pub h2: ui.StyleId,
-    pub body: ui.StyleId,
-    pub muted: ui.StyleId,
+    pub ink: ui.StyleId,
+    pub ink_2: ui.StyleId,
+    pub ink_3: ui.StyleId,
     pub metric: ui.StyleId,
-    pub badge_ok: ui.StyleId,
-    pub badge_idle: ui.StyleId,
+    pub metric_red: ui.StyleId,
+    pub stamp_red: ui.StyleId,
+    pub stamp_muted: ui.StyleId,
+    pub btn_primary: ui.StyleId,
+    pub btn_ghost: ui.StyleId,
     pub nav_active: ui.StyleId,
     pub nav_idle: ui.StyleId,
+    pub bar_track: ui.StyleId,
+    pub bar_blood: ui.StyleId,
+    pub bar_rival: ui.StyleId,
 }
 
-/// Interns the dark desktop palette on `v` for the current frame.
+/// Interns the `blood-lang.org` editorial palette for the current frame.
 pub fn make_palette(mut v: ui.View<Msg>) -> Palette {
-    let dark_bg = ui.Color.srgb(15u8, 17u8, 22u8, 1.0)
-    let sidebar_bg = ui.Color.srgb(20u8, 23u8, 30u8, 1.0)
-    let card_bg = ui.Color.srgb(26u8, 30u8, 40u8, 1.0)
-    let row_bg = ui.Color.srgb(32u8, 37u8, 49u8, 1.0)
-    let border_c = ui.Color.srgb(48u8, 56u8, 72u8, 1.0)
-    let accent_bg = ui.Color.srgb(46u8, 114u8, 235u8, 1.0)
-    let green_bg = ui.Color.srgb(26u8, 86u8, 56u8, 1.0)
-    let fg = ui.Color.srgb(236u8, 240u8, 248u8, 1.0)
-    let muted_fg = ui.Color.srgb(148u8, 160u8, 182u8, 1.0)
+    // Exact tokens from https://blood-lang.org/assets/Home.*.css
+    let ground_c = ui.Color.srgb(9u8, 9u8, 9u8, 1.0)         // #090909
+    let rail_c = ui.Color.srgb(13u8, 13u8, 12u8, 1.0)        // #0d0d0c
+    let sheet_c = ui.Color.srgb(18u8, 17u8, 16u8, 1.0)       // #121110
+    let code_c = ui.Color.srgb(12u8, 12u8, 12u8, 1.0)        // #0c0c0c
+    let hover_c = ui.Color.srgb(26u8, 25u8, 23u8, 1.0)       // #1a1917
+    let rule_c = ui.Color.srgb(35u8, 33u8, 30u8, 1.0)        // #23211e
+    let rival_c = ui.Color.srgb(56u8, 53u8, 49u8, 1.0)       // #383531
+    let red_c = ui.Color.srgb(220u8, 31u8, 58u8, 1.0)        // #dc1f3a (--bs-red)
+    let kick_c = ui.Color.srgb(232u8, 50u8, 76u8, 1.0)       // #e8324c (--bs-kick-ink)
+    let red_hi_c = ui.Color.srgb(244u8, 71u8, 95u8, 1.0)     // #f4475f
+    let head_ink = ui.Color.srgb(242u8, 242u8, 242u8, 1.0)   // #f2f2f2 (--bs-head-ink)
+    let body_ink = ui.Color.srgb(227u8, 225u8, 221u8, 1.0)   // #e3e1dd
+    let ink2 = ui.Color.srgb(154u8, 151u8, 145u8, 1.0)       // #9a9791 (--bs-ink-2)
+    let ink3 = ui.Color.srgb(104u8, 101u8, 96u8, 1.0)        // #686560 (--bs-ink-3)
 
     Palette {
-        bg: v.style(ui.Style { bg: .Some(dark_bg) }),
-        sidebar: v.style(ui.Style {
-            bg: .Some(sidebar_bg),
-            pad: ui.Insets.all(16.0),
+        ground: v.style(ui.Style { bg: .Some(ground_c) }),
+        rail: v.style(ui.Style {
+            bg: .Some(rail_c),
+            pad: ui.Insets.all(20.0),
             border_w: 1.0,
-            border: .Some(border_c),
+            border: .Some(rule_c),
         }),
-        card: v.style(ui.Style {
-            bg: .Some(card_bg),
-            pad: ui.Insets.all(16.0),
-            radius: 10.0,
+        sheet: v.style(ui.Style {
+            bg: .Some(sheet_c),
+            pad: ui.Insets.all(18.0),
+            radius: 3.0,
             border_w: 1.0,
-            border: .Some(border_c),
+            border: .Some(rule_c),
         }),
-        row_card: v.style(ui.Style {
-            bg: .Some(row_bg),
-            pad: ui.Insets.all(12.0),
-            radius: 8.0,
+        code_sheet: v.style(ui.Style {
+            bg: .Some(code_c),
+            pad: ui.Insets.all(14.0),
+            radius: 3.0,
             border_w: 1.0,
-            border: .Some(border_c),
+            border: .Some(rule_c),
         }),
-        log_box: v.style(ui.Style {
-            bg: .Some(sidebar_bg),
-            pad: ui.Insets.all(12.0),
-            radius: 8.0,
+        row_band: v.style(ui.Style {
+            bg: .Some(sheet_c),
+            hover_bg: .Some(hover_c),
+            pad: ui.Insets.all(14.0),
+            radius: 2.0,
             border_w: 1.0,
-            border: .Some(border_c),
+            border: .Some(rule_c),
         }),
-        title: v.style(ui.Style { color: .Some(fg), font: ui.Font { scale: 1.45, face: ui.FACE_SEMIBOLD } }),
-        h2: v.style(ui.Style { color: .Some(fg), font: ui.Font { scale: 1.15, face: ui.FACE_SEMIBOLD } }),
-        body: v.style(ui.Style { color: .Some(fg) }),
-        muted: v.style(ui.Style { color: .Some(muted_fg) }),
-        metric: v.style(ui.Style { color: .Some(fg), font: ui.Font { scale: 1.7, face: ui.FACE_SEMIBOLD } }),
-        badge_ok: v.style(ui.Style { bg: .Some(green_bg), color: .Some(fg), pad: ui.Insets.all(6.0), radius: 6.0 }),
-        badge_idle: v.style(ui.Style { bg: .Some(row_bg), color: .Some(muted_fg), pad: ui.Insets.all(6.0), radius: 6.0 }),
-        nav_active: v.style(ui.Style { bg: .Some(accent_bg), color: .Some(fg), pad: ui.Insets.all(10.0), radius: 8.0 }),
-        nav_idle: v.style(ui.Style { bg: .Some(sidebar_bg), color: .Some(muted_fg), pad: ui.Insets.all(10.0), radius: 8.0 }),
+        rule: v.style(ui.Style { bg: .Some(rule_c) }),
+        crimson_rule: v.style(ui.Style { bg: .Some(red_c) }),
+        wordmark: v.style(ui.Style { color: .Some(red_c), font: ui.Font { scale: 1.75, face: ui.FACE_SEMIBOLD } }),
+        kicker: v.style(ui.Style { color: .Some(kick_c), font: ui.Font { scale: 0.85, face: ui.FACE_SEMIBOLD } }),
+        heading: v.style(ui.Style { color: .Some(head_ink), font: ui.Font { scale: 1.55, face: ui.FACE_SEMIBOLD } }),
+        h2: v.style(ui.Style { color: .Some(head_ink), font: ui.Font { scale: 1.08, face: ui.FACE_SEMIBOLD } }),
+        ink: v.style(ui.Style { color: .Some(body_ink) }),
+        ink_2: v.style(ui.Style { color: .Some(ink2) }),
+        ink_3: v.style(ui.Style { color: .Some(ink3) }),
+        metric: v.style(ui.Style { color: .Some(head_ink), font: ui.Font { scale: 1.8, face: ui.FACE_SEMIBOLD } }),
+        metric_red: v.style(ui.Style { color: .Some(red_hi_c), font: ui.Font { scale: 1.8, face: ui.FACE_SEMIBOLD } }),
+        // Signature blood-lang.org crimson ink stamp (dark #090909 text punched into #dc1f3a red)
+        stamp_red: v.style(ui.Style {
+            bg: .Some(red_c),
+            color: .Some(ground_c),
+            pad: ui.Insets.xy(8.0, 4.0),
+            radius: 2.0,
+            font: ui.Font { scale: 0.85, face: ui.FACE_SEMIBOLD },
+        }),
+        stamp_muted: v.style(ui.Style {
+            bg: .Some(hover_c),
+            color: .Some(ink2),
+            pad: ui.Insets.xy(8.0, 4.0),
+            radius: 2.0,
+            border_w: 1.0,
+            border: .Some(rule_c),
+            font: ui.Font { scale: 0.85, face: ui.FACE_REGULAR },
+        }),
+        btn_primary: v.style(ui.Style {
+            bg: .Some(red_c),
+            hover_bg: .Some(red_hi_c),
+            color: .Some(ground_c),
+            pad: ui.Insets.xy(14.0, 8.0),
+            radius: 2.0,
+            font: ui.Font { scale: 0.92, face: ui.FACE_SEMIBOLD },
+        }),
+        btn_ghost: v.style(ui.Style {
+            bg: .Some(sheet_c),
+            hover_bg: .Some(hover_c),
+            color: .Some(body_ink),
+            pad: ui.Insets.xy(12.0, 8.0),
+            radius: 2.0,
+            border_w: 1.0,
+            border: .Some(rule_c),
+            font: ui.Font { scale: 0.92, face: ui.FACE_REGULAR },
+        }),
+        nav_active: v.style(ui.Style {
+            bg: .Some(hover_c),
+            color: .Some(head_ink),
+            pad: ui.Insets.xy(12.0, 9.0),
+            radius: 2.0,
+            border_w: 1.0,
+            border: .Some(red_c),
+            font: ui.Font { scale: 0.95, face: ui.FACE_SEMIBOLD },
+        }),
+        nav_idle: v.style(ui.Style {
+            bg: .Some(rail_c),
+            hover_bg: .Some(hover_c),
+            color: .Some(ink2),
+            pad: ui.Insets.xy(12.0, 9.0),
+            radius: 2.0,
+            font: ui.Font { scale: 0.95, face: ui.FACE_REGULAR },
+        }),
+        bar_track: v.style(ui.Style { bg: .Some(code_c), radius: 1.0, border_w: 1.0, border: .Some(rule_c) }),
+        bar_blood: v.style(ui.Style { bg: .Some(red_c), radius: 1.0 }),
+        bar_rival: v.style(ui.Style { bg: .Some(rival_c), radius: 1.0 }),
     }
 }

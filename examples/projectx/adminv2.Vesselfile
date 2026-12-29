@@ -1,0 +1,38 @@
+# Vessel native buildfile for bhushan/projectx/adminv2 (Next.js 16 + React 19)
+vessel "1"
+compress zstd
+squash true
+isolate container
+limits memory=512m cpu=1.0 pids=256
+
+stage base {
+    from "node:22-alpine"
+    env PNPM_HOME="/pnpm"
+    env PATH="/pnpm:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    workdir "/app"
+    run "corepack enable"
+}
+
+stage builder {
+    from "base"
+    cache "/pnpm/store"
+    copy "package.json" "pnpm-lock.yaml" "next.config.ts" "tsconfig.json" "postcss.config.mjs" "components.json" "./"
+    run "pnpm install --frozen-lockfile"
+    copy "src" "./src"
+    copy "public" "./public"
+    run "pnpm build"
+}
+
+stage runner {
+    from "node:22-alpine"
+    workdir "/app"
+    env NODE_ENV="production"
+    env PORT="3000"
+    copy --from=builder "/app/package.json" "./package.json"
+    copy --from=builder "/app/next.config.ts" "./next.config.ts"
+    copy --from=builder "/app/public" "./public"
+    copy --from=builder "/app/src" "./src"
+    expose 3000
+    user "node"
+    cmd ["pnpm", "start"]
+}

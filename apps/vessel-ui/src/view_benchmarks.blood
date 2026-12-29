@@ -1,0 +1,55 @@
+/// `blood-lang.org`-style crimson vs rival horizontal benchmark comparison chart view.
+namespace vessel.ui
+
+priv fn bar_width(val: u64, max_val: u64, full_px: f32) -> f32 {
+    if max_val == 0 { return 12.0 }
+    let ratio = val.to_f32() / max_val.to_f32()
+    let px = ratio * full_px
+    if px < 14.0 { 14.0 } else if px > full_px { full_px } else { px }
+}
+
+/// Renders Vessel (crimson `#dc1f3a`) vs Docker-style Gzip (muted `#383531`) benchmark bars.
+pub fn draw_benchmarks(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.col("bench-view", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
+        v.row("bench-head", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("bh-t", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("bh-kick", "BENCHMARKS", p.kicker)
+                v.text("bh-title", "Vessel (Zstd + Squash) vs Docker-style Gzip", p.heading)
+            }
+            v.space()
+            v.text("leg-v", "VESSEL ZSTD", p.stamp_red)
+            v.text("leg-d", "DOCKER GZIP", p.stamp_muted)
+        }
+
+        v.rect("bh-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+
+        v.col("bench-rows", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            for i in 0..s.benchmarks.len() {
+                let row = s.benchmarks[i]
+                let max_ms = if row.docker_ms > row.vessel_ms { row.docker_ms } else { row.vessel_ms }
+                let v_w = bar_width(row.vessel_ms, max_ms, 520.0)
+                let d_w = bar_width(row.docker_ms, max_ms, 520.0)
+                let speedup_x10 = if row.vessel_ms > 0 { (row.docker_ms * 10) / row.vessel_ms } else { 10 }
+                let sp_whole = speedup_x10 / 10
+                let sp_dec = speedup_x10 % 10
+
+                v.col("br-${i}", ui.Box { w: .Fill, gap: 8.0, style: p.sheet }) { mut v =>
+                    v.row("br-top", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                        v.text("br-name", row.name, p.h2)
+                        v.text("br-note", row.layers_note, p.ink_3)
+                        v.space()
+                        v.text("br-sp", "${sp_whole}.${sp_dec}x faster", p.stamp_red)
+                    }
+                    v.row("br-v-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                        v.rect("br-v-bar", ui.Box { w: .Fixed { pt: v_w }, h: .Fixed { pt: 10.0 }, style: p.bar_blood })
+                        v.text("br-v-lbl", "${row.vessel_ms} ms  |  ${row.vessel_size}", p.ink)
+                    }
+                    v.row("br-d-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                        v.rect("br-d-bar", ui.Box { w: .Fixed { pt: d_w }, h: .Fixed { pt: 10.0 }, style: p.bar_rival })
+                        v.text("br-d-lbl", "${row.docker_ms} ms  |  ${row.docker_size}", p.ink_2)
+                    }
+                }
+            }
+        }
+    }
+}

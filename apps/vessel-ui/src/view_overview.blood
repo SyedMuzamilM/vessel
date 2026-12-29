@@ -1,44 +1,78 @@
-/// Overview dashboard view for Vessel Desktop.
+/// Editorial Overview sheet inspired by `blood-lang.org`.
 namespace vessel.ui
 
-priv struct KpiCard {
+priv struct TelemetryCell {
     pub key: str,
-    pub label: str,
-    pub val: str,
-    pub sub: str,
+    pub kicker: str,
+    pub value: str,
+    pub detail: str,
+    pub highlight: bool,
 }
 
-priv fn draw_kpi_card(mut v: ui.View<Msg>, card: KpiCard, p: Palette) {
-    v.col(card.key, ui.Box { w: .Fill, gap: 6.0, style: p.card }) { mut v =>
-        v.text("lbl", card.label, p.muted)
-        v.text("val", card.val, p.metric)
-        v.text("sub", card.sub, p.muted)
+priv fn draw_telemetry(mut v: ui.View<Msg>, cell: TelemetryCell, p: Palette) {
+    v.col(cell.key, ui.Box { w: .Fill, gap: 6.0, style: p.sheet }) { mut v =>
+        v.text("k", cell.kicker, p.kicker)
+        v.text("v", cell.value, if cell.highlight { p.metric_red } else { p.metric })
+        v.text("d", cell.detail, p.ink_2)
     }
 }
 
-/// Renders the Overview KPI dashboard and quick actions.
+/// Renders the `blood-lang.org`-styled Vessel Overview band.
 pub fn draw_overview(s: AppState, p: Palette, mut v: ui.View<Msg>) {
-    v.col("overview", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
+    v.col("overview", ui.Box { w: .Fill, h: .Fill, gap: 20.0 }) { mut v =>
         v.row("ov-head", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
-            v.text("ov-title", "Vessel Engine Overview", p.title)
+            v.col("ov-titles", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("ov-kick", "ENGINE TELEMETRY", p.kicker)
+                v.text("ov-title", "Stupidly fast containers, built in Blood.", p.heading)
+            }
             v.space()
-            v.button_styled("ov-refresh", "Refresh", p.nav_idle, .Refresh)
-            v.button_styled("ov-prune", "Prune CAS", p.nav_active, .PruneBlobs)
+            v.button_styled("ov-refresh", "Refresh", p.btn_ghost, .Refresh)
+            v.button_styled("ov-prune", "Prune CAS", p.btn_primary, .PruneBlobs)
         }
+
+        v.rect("ov-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
 
         v.row("kpis", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
-            draw_kpi_card(mut v, KpiCard { key: "kpi-img", label: "OCI Images", val: "${s.images.len()}", sub: "${fmt_bytes(s.total_image_bytes)} stored" }, p)
-            draw_kpi_card(mut v, KpiCard { key: "kpi-ctr", label: "Containers", val: "${s.running_count} / ${s.containers.len()}", sub: "running / total" }, p)
-            draw_kpi_card(mut v, KpiCard { key: "kpi-dedup", label: "FastCDC Dedup", val: "${s.dedup_savings_pct}%", sub: "chunk-level savings" }, p)
-            draw_kpi_card(mut v, KpiCard { key: "kpi-vm", label: "Micro-VM", val: "${s.vm_cfg.cpus} vCPU", sub: "${s.vm_cfg.memory_mib} MiB cap" }, p)
+            draw_telemetry(mut v, TelemetryCell {
+                key: "kpi-img",
+                kicker: "OCI IMAGES",
+                value: "${s.images.len()}",
+                detail: "${fmt_bytes(s.total_image_bytes)} in CAS",
+                highlight: false,
+            }, p)
+            draw_telemetry(mut v, TelemetryCell {
+                key: "kpi-ctr",
+                kicker: "CONTAINERS",
+                value: "${s.running_count} / ${s.containers.len()}",
+                detail: "active / total bundles",
+                highlight: s.running_count > 0,
+            }, p)
+            draw_telemetry(mut v, TelemetryCell {
+                key: "kpi-dedup",
+                kicker: "FASTCDC DEDUP",
+                value: "${s.dedup_savings_pct}%",
+                detail: "chunk-level savings",
+                highlight: true,
+            }, p)
+            draw_telemetry(mut v, TelemetryCell {
+                key: "kpi-vm",
+                kicker: "MICRO-VM",
+                value: "${s.vm_cfg.cpus} vCPU",
+                detail: "${s.vm_cfg.memory_mib} MiB cap",
+                highlight: false,
+            }, p)
         }
 
-        v.col("ov-info", ui.Box { w: .Fill, gap: 8.0, style: p.card }) { mut v =>
-            v.text("arch-h", "Pure-Blood Container Stack", p.h2)
-            v.text("arch-1", "Storage:    OCI CAS at ${s.root} (atomic SHA-256 blobs + BLAKE3 step cache)", p.body)
-            v.text("arch-2", "Buildfiles: Native Vesselfile (Zstd + squash + limits) & compatible Dockerfile", p.body)
-            v.text("arch-3", "Isolation:  Linux namespaces + cgroups v2 + arm64/x86_64 cBPF seccomp + Apple Silicon Micro-VM", p.body)
-            v.text("arch-4", "Status:     ${s.status_banner}", p.muted)
+        v.col("ov-spec", ui.Box { w: .Fill, gap: 10.0, style: p.code_sheet }) { mut v =>
+            v.row("spec-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.text("spec-stamp", "ARCHITECTURE", p.stamp_red)
+                v.text("spec-sub", "Zero-GC native binary  |  Explicit capability boundaries  |  Reproducible OCI CAS", p.ink_2)
+            }
+            v.rect("spec-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+            v.text("spec-1", "store     ${s.root}/blobs/sha256  (atomic writes, BLAKE3 step cache, mark-and-sweep GC)", p.ink)
+            v.text("spec-2", "builder   Vesselfile (compress zstd, squash, limits, cache) + full Dockerfile parity", p.ink)
+            v.text("spec-3", "runtime   Linux namespaces + cgroups v2 + arm64/x86_64 cBPF seccomp + Apple Silicon Micro-VM", p.ink)
+            v.text("spec-4", "status    ${s.status_banner}", p.ink_2)
         }
     }
 }
