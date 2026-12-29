@@ -1,5 +1,6 @@
 /// Vessel — Pure-Blood OCI Container Engine, Build DAG & Micro-VM Runtime.
 Workspace {
     members: [
+        "packages/oci-spec",
     ]
 }

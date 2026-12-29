@@ -1,0 +1,6 @@
+/// Pure zero-capability OCI Image Spec, Digest, MediaType, and Runtime Spec types.
+Package {
+    name: "vessel.oci"
+    src: "src"
+    caps: []
+}

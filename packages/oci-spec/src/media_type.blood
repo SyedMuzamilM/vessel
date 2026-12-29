@@ -1,0 +1,58 @@
+/// Standard OCI v1 and Docker Distribution v2 media types.
+namespace vessel.oci
+
+pub const OCI_IMAGE_INDEX: str = "application/vnd.oci.image.index.v1+json"
+pub const OCI_IMAGE_MANIFEST: str = "application/vnd.oci.image.manifest.v1+json"
+pub const OCI_IMAGE_CONFIG: str = "application/vnd.oci.image.config.v1+json"
+
+pub const OCI_LAYER_TAR: str = "application/vnd.oci.image.layer.v1.tar"
+pub const OCI_LAYER_TAR_GZIP: str = "application/vnd.oci.image.layer.v1.tar+gzip"
+pub const OCI_LAYER_TAR_ZSTD: str = "application/vnd.oci.image.layer.v1.tar+zstd"
+pub const OCI_LAYER_TAR_ZSTD_CHUNKED: str = "application/vnd.vessel.image.layer.v1.tar+zstd.chunked"
+
+pub const DOCKER_MANIFEST_LIST: str = "application/vnd.docker.distribution.manifest.list.v2+json"
+pub const DOCKER_MANIFEST_V2: str = "application/vnd.docker.distribution.manifest.v2+json"
+pub const DOCKER_CONFIG_V2: str = "application/vnd.docker.container.image.v1+json"
+pub const DOCKER_LAYER_TAR_GZIP: str = "application/vnd.docker.image.rootfs.diff.tar.gzip"
+
+/// Compression codec encoded by a layer's media type.
+@derive(Copy, Eq, Show)
+pub enum LayerCompression {
+    None,
+    Gzip,
+    Zstd,
+    ZstdChunked,
+}
+
+/// Identifies the compression format of an OCI or Docker layer media type.
+pub fn compression_of_media_type(media_type: str) -> LayerCompression {
+    if media_type == OCI_LAYER_TAR_ZSTD_CHUNKED || media_type.ends_with("+zstd.chunked") {
+        .ZstdChunked
+    } else if media_type == OCI_LAYER_TAR_ZSTD || media_type.ends_with("+zstd") {
+        .Zstd
+    } else if media_type == OCI_LAYER_TAR_GZIP || media_type == DOCKER_LAYER_TAR_GZIP || media_type.ends_with("+gzip") || media_type.ends_with(".gzip") {
+        .Gzip
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical OCI layer media type for a compression format.
+pub fn media_type_for_compression(c: LayerCompression) -> str {
+    match c {
+        .None => OCI_LAYER_TAR,
+        .Gzip => OCI_LAYER_TAR_GZIP,
+        .Zstd => OCI_LAYER_TAR_ZSTD,
+        .ZstdChunked => OCI_LAYER_TAR_ZSTD_CHUNKED,
+    }
+}
+
+/// Returns true if `media_type` is an OCI Image Index or Docker Manifest List.
+pub fn is_index_media_type(media_type: str) -> bool {
+    media_type == OCI_IMAGE_INDEX || media_type == DOCKER_MANIFEST_LIST
+}
+
+/// Returns true if `media_type` is an OCI Image Manifest or Docker v2 Manifest.
+pub fn is_manifest_media_type(media_type: str) -> bool {
+    media_type == OCI_IMAGE_MANIFEST || media_type == DOCKER_MANIFEST_V2
+}

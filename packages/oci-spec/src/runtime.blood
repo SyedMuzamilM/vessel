@@ -1,0 +1,222 @@
+/// OCI Runtime Specification v1.2 (`config.json`) for spawning isolated containers.
+namespace vessel.oci
+
+/// Isolation backend selected for a container (`Container` = Linux namespaces, `MicroVm` = dedicated VM).
+@derive(std.Json, Copy, Eq, Show)
+pub enum IsolationMode {
+    Container,
+    MicroVm,
+}
+
+/// Cgroup v2 resource caps attached to a container.
+@derive(std.Json, Copy, Eq, Show)
+pub struct ResourceLimits {
+    /// Hard memory limit in bytes (`0` = unlimited).
+    pub memory_bytes: u64 = 0,
+    /// CPU quota in microseconds per 100ms period (`0` = unlimited; `100_000` = 1 core).
+    pub cpu_quota_us: u64 = 0,
+    pub cpu_period_us: u64 = 100_000,
+    /// Maximum number of processes/threads (`0` = unlimited; prevents fork bombs).
+    pub pids_max: u64 = 256,
+}
+
+/// Container process specification inside OCI `config.json`.
+@derive(std.Json, Eq, Show)
+pub struct ProcessSpec {
+    pub terminal: bool = false,
+    pub cwd: str = "/",
+    pub args: Vec<str> = [],
+    pub env: Vec<str> = [],
+    pub uid: u32 = 0,
+    pub gid: u32 = 0,
+    pub no_new_privileges: bool = true,
+    pub capabilities: Vec<str> = [],
+}
+
+/// Container root filesystem mount specification.
+@derive(std.Json, Eq, Show)
+pub struct RootSpec {
+    pub path: str = "rootfs",
+    pub readonly: bool = false,
+}
+
+/// Additional filesystem mount inside a container (`/proc`, `/sys`, `/dev`, bind mounts).
+@derive(std.Json, Eq, Show)
+pub struct MountSpec {
+    pub destination: str,
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub source: str,
+    pub options: Vec<str> = [],
+}
+
+/// Linux namespace entry in OCI `config.json`.
+@derive(std.Json, Eq, Show)
+pub struct NamespaceSpec {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub path: str = "",
+}
+
+/// Linux-specific isolation settings in OCI `config.json`.
+@derive(std.Json, Eq, Show)
+pub struct LinuxSpec {
+    pub namespaces: Vec<NamespaceSpec> = [],
+    pub resources: ResourceLimits = ResourceLimits {},
+    pub cgroups_path: str = "",
+    pub masked_paths: Vec<str> = [],
+    pub readonly_paths: Vec<str> = [],
+    pub seccomp_blocked_syscalls: Vec<str> = [],
+}
+
+/// Complete OCI Runtime Specification (`config.json`).
+@derive(std.Json, Eq, Show)
+pub struct RuntimeConfig {
+    @std.Json(rename: "ociVersion")
+    pub oci_version: str = "1.2.0",
+    pub hostname: str = "vessel",
+    pub isolation: IsolationMode = .Container,
+    pub process: ProcessSpec = ProcessSpec {},
+    pub root: RootSpec = RootSpec {},
+    pub mounts: Vec<MountSpec> = [],
+    pub linux: LinuxSpec = LinuxSpec {},
+}
+
+/// Minimal safe Linux capabilities granted to standard containers (drops `CAP_SYS_ADMIN`, etc.).
+pub fn default_capabilities() -> Vec<str> {
+    [
+        "CAP_CHOWN",
+        "CAP_DAC_OVERRIDE",
+        "CAP_FOWNER",
+        "CAP_FSETID",
+        "CAP_KILL",
+        "CAP_SETGID",
+        "CAP_SETUID",
+        "CAP_SETPCAP",
+        "CAP_NET_BIND_SERVICE",
+        "CAP_AUDIT_WRITE",
+    ]
+}
+
+/// High-risk Linux syscalls blocked by Vessel's default seccomp-BPF policy.
+pub fn default_blocked_syscalls() -> Vec<str> {
+    [
+        "kexec_load",
+        "kexec_file_load",
+        "reboot",
+        "swapon",
+        "swapoff",
+        "mount",
+        "umount2",
+        "pivot_root",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "ptrace",
+        "bpf",
+        "perf_event_open",
+        "unshare",
+        "setns",
+        "open_by_handle_at",
+        "userfaultfd",
+        "io_uring_setup",
+    ]
+}
+
+/// Standard Linux container mounts (`/proc`, `/dev`, `/dev/pts`, `/sys`).
+pub fn default_linux_mounts() -> Vec<MountSpec> {
+    [
+        MountSpec { destination: "/proc", kind: "proc", source: "proc", options: [] },
+        MountSpec { destination: "/dev", kind: "tmpfs", source: "tmpfs", options: ["nosuid", "strictatime", "mode=755", "size=65536k"] },
+        MountSpec { destination: "/dev/pts", kind: "devpts", source: "devpts", options: ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"] },
+        MountSpec { destination: "/sys", kind: "sysfs", source: "sysfs", options: ["nosuid", "noexec", "nodev", "ro"] },
+    ]
+}
+
+/// Standard Linux namespaces isolating PID, mount, IPC, UTS, network, and cgroup views.
+pub fn default_linux_namespaces(rootless: bool) -> Vec<NamespaceSpec> {
+    let ns: Vec<NamespaceSpec> = [
+        NamespaceSpec { kind: "pid" },
+        NamespaceSpec { kind: "mount" },
+        NamespaceSpec { kind: "ipc" },
+        NamespaceSpec { kind: "uts" },
+        NamespaceSpec { kind: "network" },
+        NamespaceSpec { kind: "cgroup" },
+    ]
+    if rootless {
+        ns.push(NamespaceSpec { kind: "user" })
+    }
+    ns
+}
+
+/// Builds an OCI `RuntimeConfig` from an `ImageConfig`, rootfs directory, and resource limits.
+pub fn RuntimeConfig.from_image(
+    id: str,
+    img: ImageConfig,
+    rootfs_path: str,
+    override_cmd: [str],
+    limits: ResourceLimits,
+    isolation: IsolationMode,
+    rootless: bool,
+) -> RuntimeConfig {
+    let cwd = if img.config.working_dir.is_empty() { "/" } else { img.config.working_dir.clone() }
+    let env: Vec<str> = []
+    for e in img.config.env {
+        env.push(e.clone())
+    }
+    if env.is_empty() {
+        env.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        env.push("TERM=xterm-256color")
+    }
+    let args = img.effective_args(override_cmd)
+    if args.is_empty() {
+        args.push("/bin/sh")
+    }
+    RuntimeConfig {
+        oci_version: "1.2.0",
+        hostname: id.clone(),
+        isolation: isolation,
+        process: ProcessSpec {
+            terminal: false,
+            cwd: cwd,
+            args: args,
+            env: env,
+            uid: 0,
+            gid: 0,
+            no_new_privileges: true,
+            capabilities: default_capabilities(),
+        },
+        root: RootSpec { path: rootfs_path.clone(), readonly: false },
+        mounts: default_linux_mounts(),
+        linux: LinuxSpec {
+            namespaces: default_linux_namespaces(rootless),
+            resources: limits,
+            cgroups_path: "/vessel/$id",
+            masked_paths: [
+                "/proc/acpi",
+                "/proc/kcore",
+                "/proc/keys",
+                "/proc/sched_debug",
+                "/sys/firmware",
+            ],
+            readonly_paths: [
+                "/proc/bus",
+                "/proc/fs",
+                "/proc/irq",
+                "/proc/sys",
+                "/proc/sysrq-trigger",
+            ],
+            seccomp_blocked_syscalls: default_blocked_syscalls(),
+        },
+    }
+}
+
+/// Encodes an OCI `RuntimeConfig` as JSON (`config.json`).
+pub fn RuntimeConfig.encode_json(cfg: RuntimeConfig) -> str {
+    std.json.encode(cfg)
+}
+
+/// Decodes an OCI `RuntimeConfig` from JSON.
+pub fn RuntimeConfig.decode_json(raw: str) -> RuntimeConfig fails { std.json.Bad } {
+    std.json.decode<RuntimeConfig>(raw)?
+}

@@ -1,0 +1,83 @@
+/// Content-addressable OCI digests (`sha256:<64-hex>` and `blake3:<64-hex>`).
+namespace vessel.oci
+
+/// Supported cryptographic hash algorithms for OCI content addressing and build caching.
+@derive(Copy, Eq, Show)
+pub enum DigestAlgo {
+    Sha256,
+    Blake3,
+}
+
+/// Canonical string prefix for a digest algorithm (`"sha256"` or `"blake3"`).
+pub fn DigestAlgo.as_str(a: DigestAlgo) -> str {
+    match a {
+        .Sha256 => "sha256",
+        .Blake3 => "blake3",
+    }
+}
+
+/// A validated OCI content digest (`"<algo>:<64 lowercase hex>"`).
+@derive(Eq, Show)
+pub struct Digest {
+    pub algo: DigestAlgo,
+    pub hex: str,
+}
+
+/// Encodes raw bytes into lowercase hexadecimal text.
+pub fn hex_encode(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// Returns whether `s` consists of exactly `expected_len` lowercase hex characters.
+pub fn is_valid_hex(s: str, expected_len: u64) -> bool {
+    s.len() == expected_len && std.enc.is_lower_hex(s)
+}
+
+/// Computes the OCI-standard SHA-256 digest of `data`.
+pub fn Digest.sha256(data: [u8]) -> Digest {
+    let raw = std.crypto.sha256(data)
+    Digest { algo: .Sha256, hex: std.enc.hex_32(raw) }
+}
+
+/// Computes the fast BLAKE3 digest of `data` (used for build DAG cache keys & FastCDC chunks).
+pub fn Digest.blake3(data: [u8]) -> Digest {
+    let raw = std.hash.blake3(data)
+    Digest { algo: .Blake3, hex: std.enc.hex_32(raw) }
+}
+
+/// Parses and validates an OCI digest string such as `"sha256:<64 hex>"` or `"blake3:<64 hex>"`.
+pub fn Digest.parse(raw: str) -> Digest fails { std.Malformed } {
+    let sep = raw.find(":") catch { NotFound { .. } => fail std.Malformed { at: 0 } }
+    let algo_str = raw[0..sep]
+    let hex_str = raw[sep + 1..raw.len()]
+    let algo: DigestAlgo = if algo_str == "sha256" {
+        .Sha256
+    } else if algo_str == "blake3" {
+        .Blake3
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+    if !is_valid_hex(hex_str, 64) {
+        fail std.Malformed { at: sep + 1 }
+    }
+    Digest { algo: algo, hex: hex_str.clone() }
+}
+
+/// Formats `d` in canonical OCI form (`"sha256:..."`).
+pub fn Digest.to_string(d: Digest) -> str {
+    "${d.algo.as_str()}:${d.hex}"
+}
+
+/// Returns the 12-character short hex ID (like `docker images`).
+pub fn Digest.short_hex(d: Digest) -> str {
+    if d.hex.len() >= 12 { d.hex[0..12].clone() } else { d.hex.clone() }
+}
+
+/// Verifies that `data` hashes to `d`.
+pub fn Digest.verify(d: Digest, data: [u8]) -> bool {
+    let actual = match d.algo {
+        .Sha256 => Digest.sha256(data),
+        .Blake3 => Digest.blake3(data),
+    }
+    actual.hex == d.hex
+}

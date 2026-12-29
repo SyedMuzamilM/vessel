@@ -1,0 +1,170 @@
+/// OCI Image Spec v1 wire types (`ImageIndex`, `ImageManifest`, `ImageConfig`, `Descriptor`).
+namespace vessel.oci
+
+/// Target OS/CPU platform of a manifest inside an Image Index.
+@derive(std.Json, Eq, Show)
+pub struct Platform {
+    pub architecture: str = "arm64",
+    pub os: str = "linux",
+    pub variant: str = "",
+}
+
+/// Returns the default container guest platform for the current CPU architecture.
+pub fn Platform.default_linux() -> Platform {
+    Platform { architecture: "arm64", os: "linux", variant: "" }
+}
+
+/// Content descriptor referencing an OCI blob by media type, digest, and byte length.
+@derive(std.Json, Eq, Show)
+pub struct Descriptor {
+    @std.Json(rename: "mediaType")
+    pub media_type: str,
+    pub digest: str,
+    pub size: u64,
+    pub platform: Option<Platform> = .None,
+}
+
+/// Multi-platform OCI Image Index (`application/vnd.oci.image.index.v1+json`).
+@derive(std.Json, Eq, Show)
+pub struct ImageIndex {
+    @std.Json(rename: "schemaVersion")
+    pub schema_version: u64 = 2,
+    @std.Json(rename: "mediaType")
+    pub media_type: str = OCI_IMAGE_INDEX,
+    pub manifests: Vec<Descriptor> = [],
+}
+
+/// Selects the best matching manifest descriptor in `idx` for `(os, arch, variant)`.
+pub fn ImageIndex.find_platform(idx: ImageIndex, os: str, arch: str, variant: str) -> Option<Descriptor> {
+    let fallback: Option<Descriptor> = .None
+    for desc in idx.manifests {
+        if desc.platform is .Some(p) {
+            if p.os == os && p.architecture == arch {
+                if variant == "" || p.variant == variant {
+                    return .Some(desc.clone())
+                }
+                if fallback.is_none() {
+                    fallback = .Some(desc.clone())
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// Encodes an `ImageIndex` as JSON.
+pub fn ImageIndex.encode_json(idx: ImageIndex) -> str {
+    std.json.encode(idx)
+}
+
+/// Decodes an `ImageIndex` from JSON.
+pub fn ImageIndex.decode_json(raw: str) -> ImageIndex fails { std.json.Bad } {
+    std.json.decode<ImageIndex>(raw)?
+}
+
+/// OCI Image Manifest (`application/vnd.oci.image.manifest.v1+json`).
+@derive(std.Json, Eq, Show)
+pub struct ImageManifest {
+    @std.Json(rename: "schemaVersion")
+    pub schema_version: u64 = 2,
+    @std.Json(rename: "mediaType")
+    pub media_type: str = OCI_IMAGE_MANIFEST,
+    pub config: Descriptor,
+    pub layers: Vec<Descriptor> = [],
+}
+
+/// Total compressed size in bytes across all layers of `m`.
+pub fn ImageManifest.total_layer_bytes(m: ImageManifest) -> u64 {
+    let total: u64 = 0
+    for layer in m.layers {
+        total += layer.size
+    }
+    total
+}
+
+/// Encodes an `ImageManifest` as JSON.
+pub fn ImageManifest.encode_json(m: ImageManifest) -> str {
+    std.json.encode(m)
+}
+
+/// Decodes an `ImageManifest` from JSON.
+pub fn ImageManifest.decode_json(raw: str) -> ImageManifest fails { std.json.Bad } {
+    std.json.decode<ImageManifest>(raw)?
+}
+
+/// Container execution defaults embedded inside an OCI Image Config.
+@derive(std.Json, Eq, Show)
+pub struct ContainerConfig {
+    @std.Json(rename: "User")
+    pub user: str = "",
+    @std.Json(rename: "Env")
+    pub env: Vec<str> = [],
+    @std.Json(rename: "Entrypoint")
+    pub entrypoint: Vec<str> = [],
+    @std.Json(rename: "Cmd")
+    pub cmd: Vec<str> = [],
+    @std.Json(rename: "WorkingDir")
+    pub working_dir: str = "",
+    @std.Json(rename: "ExposedPorts")
+    pub exposed_ports: Vec<str> = [],
+    @std.Json(rename: "Labels")
+    pub labels: Map<str, str> = Map.new(),
+    @std.Json(rename: "StopSignal")
+    pub stop_signal: str = "SIGTERM",
+}
+
+/// Uncompressed layer diff IDs (`sha256:...` of each layer's tar bytes before compression).
+@derive(std.Json, Eq, Show)
+pub struct RootFs {
+    @std.Json(rename: "type")
+    pub kind: str = "layers",
+    pub diff_ids: Vec<str> = [],
+}
+
+/// Single build history entry inside an OCI Image Config.
+@derive(std.Json, Eq, Show)
+pub struct HistoryEntry {
+    pub created: str = "1970-01-01T00:00:00Z",
+    pub created_by: str = "",
+    pub empty_layer: bool = false,
+    pub comment: str = "",
+}
+
+/// OCI Image Config (`application/vnd.oci.image.config.v1+json`).
+@derive(std.Json, Eq, Show)
+pub struct ImageConfig {
+    pub architecture: str = "arm64",
+    pub os: str = "linux",
+    pub created: str = "1970-01-01T00:00:00Z",
+    pub config: ContainerConfig = ContainerConfig {},
+    pub rootfs: RootFs = RootFs {},
+    pub history: Vec<HistoryEntry> = [],
+}
+
+/// Encodes an `ImageConfig` as JSON.
+pub fn ImageConfig.encode_json(cfg: ImageConfig) -> str {
+    std.json.encode(cfg)
+}
+
+/// Decodes an `ImageConfig` from JSON.
+pub fn ImageConfig.decode_json(raw: str) -> ImageConfig fails { std.json.Bad } {
+    std.json.decode<ImageConfig>(raw)?
+}
+
+/// Combines `Entrypoint` and `Cmd` (plus optional override args) into the final argv.
+pub fn ImageConfig.effective_args(cfg: ImageConfig, override_cmd: [str]) -> Vec<str> {
+    let args: Vec<str> = []
+    for e in cfg.config.entrypoint {
+        args.push(e.clone())
+    }
+    if override_cmd.len() > 0 {
+        for a in override_cmd {
+            args.push(a.clone())
+        }
+    } else {
+        for c in cfg.config.cmd {
+            args.push(c.clone())
+        }
+    }
+    args
+}

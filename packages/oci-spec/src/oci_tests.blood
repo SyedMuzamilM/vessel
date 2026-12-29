@@ -1,0 +1,135 @@
+namespace vessel.oci
+
+test "sha256 digest matches NIST empty and abc vectors" {
+    let empty_d = Digest.sha256(std.bytes.of_str(""))
+    assert empty_d.to_string() == "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert empty_d.short_hex() == "e3b0c44298fc"
+    assert empty_d.verify(std.bytes.of_str(""))
+    assert !empty_d.verify(std.bytes.of_str("x"))
+
+    let abc_d = Digest.sha256(std.bytes.of_str("abc"))
+    assert abc_d.to_string() == "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "blake3 digest parses and verifies cleanly" {
+    let data = std.bytes.of_str("vessel-layer-chunk")
+    let d = Digest.blake3(data)
+    let parsed = Digest.parse(d.to_string())?
+    assert parsed == d
+    assert parsed.algo == .Blake3
+    assert parsed.verify(data)
+}
+
+test "digest parser rejects malformed algorithms and non-hex strings" {
+    assert (try Digest.parse("md5:0000000000000000000000000000000000000000000000000000000000000000")).is_err()
+    assert (try Digest.parse("sha256:short")).is_err()
+    assert (try Digest.parse("sha256:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ")).is_err()
+    assert (try Digest.parse("no-colon")).is_err()
+}
+
+test "media type compression detection covers OCI and Docker v2" {
+    assert compression_of_media_type(OCI_LAYER_TAR) == .None
+    assert compression_of_media_type(OCI_LAYER_TAR_GZIP) == .Gzip
+    assert compression_of_media_type(DOCKER_LAYER_TAR_GZIP) == .Gzip
+    assert compression_of_media_type(OCI_LAYER_TAR_ZSTD) == .Zstd
+    assert compression_of_media_type(OCI_LAYER_TAR_ZSTD_CHUNKED) == .ZstdChunked
+    assert is_index_media_type(OCI_IMAGE_INDEX)
+    assert is_index_media_type(DOCKER_MANIFEST_LIST)
+    assert is_manifest_media_type(OCI_IMAGE_MANIFEST)
+    assert is_manifest_media_type(DOCKER_MANIFEST_V2)
+}
+
+test "image index selects matching linux/arm64 manifest and round-trips wire JSON" {
+    let idx = ImageIndex {
+        manifests: [
+            Descriptor {
+                media_type: OCI_IMAGE_MANIFEST,
+                digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                size: 512,
+                platform: .Some(Platform { architecture: "amd64", os: "linux", variant: "" }),
+            },
+            Descriptor {
+                media_type: OCI_IMAGE_MANIFEST,
+                digest: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                size: 480,
+                platform: .Some(Platform { architecture: "arm64", os: "linux", variant: "v8" }),
+            },
+        ],
+    }
+    let json = idx.encode_json()
+    assert json.contains("\"schemaVersion\":2")
+    assert json.contains("\"mediaType\":\"application/vnd.oci.image.index.v1+json\"")
+
+    let decoded = ImageIndex.decode_json(json)?
+    assert decoded == idx
+    let .Some(picked) = decoded.find_platform("linux", "arm64", "v8") else {
+        assert false
+        return
+    }
+    assert picked.size == 480
+}
+
+test "image manifest and config round-trip OCI wire keys" {
+    let manifest = ImageManifest {
+        config: Descriptor {
+            media_type: OCI_IMAGE_CONFIG,
+            digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            size: 120,
+        },
+        layers: [
+            Descriptor {
+                media_type: OCI_LAYER_TAR_ZSTD,
+                digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                size: 1024,
+            },
+            Descriptor {
+                media_type: OCI_LAYER_TAR_ZSTD,
+                digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                size: 2048,
+            },
+        ],
+    }
+    assert manifest.total_layer_bytes() == 3072
+    let m_json = manifest.encode_json()
+    assert ImageManifest.decode_json(m_json)? == manifest
+
+    let cfg = ImageConfig {
+        architecture: "arm64",
+        os: "linux",
+        config: ContainerConfig {
+            working_dir: "/app",
+            entrypoint: ["/app/server"],
+            cmd: ["--port", "8080"],
+            env: ["RUST_LOG=info"],
+        },
+        rootfs: RootFs {
+            diff_ids: ["sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"],
+        },
+    }
+    let c_json = cfg.encode_json()
+    assert c_json.contains("\"WorkingDir\":\"/app\"")
+    assert c_json.contains("\"Entrypoint\":[\"/app/server\"]")
+    let dec_cfg = ImageConfig.decode_json(c_json)?
+    assert dec_cfg == cfg
+    assert dec_cfg.effective_args([]) == ["/app/server", "--port", "8080"]
+    assert dec_cfg.effective_args(["--help"]) == ["/app/server", "--help"]
+}
+
+test "runtime config applies security defaults and resource limits" {
+    let cfg = ImageConfig {
+        config: ContainerConfig {
+            working_dir: "/srv",
+            cmd: ["/bin/app"],
+        },
+    }
+    let limits = ResourceLimits { memory_bytes: 268_435_456, cpu_quota_us: 100_000, cpu_period_us: 100_000, pids_max: 64 }
+    let rt = RuntimeConfig.from_image("c-01", cfg, "/var/lib/vessel/c-01/rootfs", [], limits, .Container, true)
+    assert rt.process.no_new_privileges
+    assert rt.process.cwd == "/srv"
+    assert rt.process.args == ["/bin/app"]
+    assert rt.linux.namespaces.len() == 7
+    assert rt.linux.seccomp_blocked_syscalls.contains("kexec_load")
+    let json = rt.encode_json()
+    assert json.contains("\"ociVersion\":\"1.2.0\"")
+    assert RuntimeConfig.decode_json(json)? == rt
+}
