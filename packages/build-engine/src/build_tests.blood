@@ -150,3 +150,29 @@ stage runtime {
         assert !std.sys.Fs.exists("/out-rootfs/app/junk.tmp")?
     }
 }
+
+test "multi-source and wildcard COPY expands all files cleanly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mc")?
+        std.sys.write_text("/mc/package.json", "{}")?
+        std.sys.write_text("/mc/pnpm-lock.yaml", "lock")?
+        std.sys.write_text("/mc/tsconfig.json", "{}")?
+        std.sys.write_text("/mc/tsconfig.base.json", "{}")?
+
+        let df = """
+FROM scratch
+WORKDIR /home
+COPY package.json pnpm-lock.yaml ./
+COPY tsconfig*.json ./
+"""
+        let spec = parse_buildfile("Dockerfile", df)?
+        let store = vessel.store.Store.init("/mc-store")?
+        let res = build_image(store, spec, "/mc", BuildOptions { tag: "mc:v1", override_squash: .Some(true) })?
+        assert res.layer_count == 1
+        let _ = store.unpack_image("mc:v1", "/mc-out")?
+        assert std.sys.Fs.exists("/mc-out/home/package.json")?
+        assert std.sys.Fs.exists("/mc-out/home/pnpm-lock.yaml")?
+        assert std.sys.Fs.exists("/mc-out/home/tsconfig.json")?
+        assert std.sys.Fs.exists("/mc-out/home/tsconfig.base.json")?
+    }
+}

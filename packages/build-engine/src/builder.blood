@@ -122,6 +122,18 @@ priv fn read_context_selection(
     let clean_src = vessel.store.sanitize_tar_path(src_spec) catch {
         std.Malformed { .. } => fail BuildError.Io("invalid COPY source path: $src_spec"),
     }
+    // Support glob wildcards like `COPY tsconfig*.json ./`
+    if clean_src.contains("*") || clean_src.contains("?") {
+        let all: Vec<(str, Vec<u8>)> = []
+        collect_dir_files(context_dir, "", "", rules, mut all)?
+        let matched: Vec<(str, Vec<u8>)> = []
+        for (rel_p, data) in all {
+            if glob_match(clean_src, rel_p) {
+                matched.push((rel_p.clone(), data.clone()))
+            }
+        }
+        return (matched, false)
+    }
     let full = std.path.join(context_dir, clean_src)
     let st = std.sys.Fs.lstat(full) catch {
         std.sys.IoError { .. } => fail BuildError.Io("COPY source not found: $src_spec"),

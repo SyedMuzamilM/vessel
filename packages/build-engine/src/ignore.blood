@@ -27,7 +27,8 @@ pub fn IgnoreRules.parse(src: str) -> IgnoreRules {
     IgnoreRules { patterns: patterns }
 }
 
-priv fn glob_match(pat: str, text: str) -> bool {
+/// Matches a glob pattern (`*`, `?`) against `text`.
+pub fn glob_match(pat: str, text: str) -> bool {
     let pi: u64 = 0
     let ti: u64 = 0
     let star_p: Option<u64> = .None

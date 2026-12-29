@@ -185,13 +185,16 @@ pub fn parse_vesselfile(src: str) -> BuildSpec fails { BuildError } {
                 }
             }
             if pos.len() < 2 {
-                fail BuildError.Parse { line: line_no, message: "copy requires <src> <dst>" }
+                fail BuildError.Parse { line: line_no, message: "copy requires <src...> <dst>" }
             }
-            spec.stages[idx].instructions.push(Instruction.Copy {
-                from_stage: from_stage,
-                src: pos[0].clone(),
-                dst: pos[pos.len() - 1].clone(),
-            })
+            let dst_p = pos[pos.len() - 1].clone()
+            for pi in 0..(pos.len() - 1) {
+                spec.stages[idx].instructions.push(Instruction.Copy {
+                    from_stage: from_stage.clone(),
+                    src: pos[pi].clone(),
+                    dst: dst_p.clone(),
+                })
+            }
         } else if kw == "run" {
             let caches = spec.stages[idx].cache_mounts.clone()
             let secrets = spec.stages[idx].secrets.clone()

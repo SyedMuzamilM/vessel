@@ -163,11 +163,16 @@ pub fn parse_dockerfile(src: str) -> BuildSpec fails { BuildError } {
                 }
             }
             if pos_args.len() < 2 {
-                fail BuildError.Parse { line: line_no, message: "COPY requires <src> and <dst>" }
+                fail BuildError.Parse { line: line_no, message: "COPY requires <src...> <dst>" }
             }
-            let src_p = pos_args[0].clone()
             let dst_p = pos_args[pos_args.len() - 1].clone()
-            spec.stages[cur].instructions.push(Instruction.Copy { from_stage: from_stage, src: src_p, dst: dst_p })
+            for pi in 0..(pos_args.len() - 1) {
+                spec.stages[cur].instructions.push(Instruction.Copy {
+                    from_stage: from_stage.clone(),
+                    src: pos_args[pi].clone(),
+                    dst: dst_p.clone(),
+                })
+            }
         } else if kw == "ADD" {
             let toks = split_tokens(rest)
             if toks.len() < 2 {
