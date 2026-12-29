@@ -34,6 +34,11 @@ pub struct ContainerRecord {
     pub bundle_dir: str,
     pub rootfs_dir: str,
     pub limits: vessel.oci.ResourceLimits,
+    pub ports: Vec<str> = [],
+    pub env: Vec<str> = [],
+    pub volumes: Vec<str> = [],
+    pub compose_project: str = "",
+    pub compose_service: str = "",
     pub pid: Option<u32> = .None,
     pub exit_code: Option<i32> = .None,
 }
@@ -170,6 +175,26 @@ pub fn ContainerManager.create(
         rootfs_dir: rootfs,
         limits: limits,
     }
+    save_record(mgr, rec)?
+    rec
+}
+
+/// Updates metadata fields (ports, env, volumes, compose project/service) on an existing container.
+pub fn ContainerManager.set_metadata(
+    mgr: ContainerManager,
+    id: str,
+    ports: Vec<str>,
+    env: Vec<str>,
+    volumes: Vec<str>,
+    compose_project: str,
+    compose_service: str,
+) -> ContainerRecord needs { std.sys.Fs } fails { RuntimeError } {
+    let rec = mgr.get(id)?
+    rec.ports = ports.clone()
+    rec.env = env.clone()
+    rec.volumes = volumes.clone()
+    rec.compose_project = compose_project.clone()
+    rec.compose_service = compose_service.clone()
     save_record(mgr, rec)?
     rec
 }

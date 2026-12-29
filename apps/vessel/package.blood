@@ -8,6 +8,7 @@ Package {
         Dep { name: "vessel.store", caps: [.Fs] }
         Dep { name: "vessel.build", caps: [.Fs] }
         Dep { name: "vessel.registry", caps: [.Fs] }
-        Dep { name: "vessel.runtime", caps: [.Fs] }
+        Dep { name: "vessel.runtime", caps: [.Fs, .Process] }
+        Dep { name: "vessel.compose", caps: [.Fs, .Process] }
     ]
 }

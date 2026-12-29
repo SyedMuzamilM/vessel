@@ -1,0 +1,228 @@
+/// Compose dependency DAG planner and `up` / `down` / `ps` orchestrator.
+namespace vessel.compose
+
+/// Options controlling `compose_up`.
+@derive(Eq, Show)
+pub struct ComposeUpOptions {
+    pub force_build: bool = false,
+    pub selected_services: Vec<str> = [],
+    pub override_zstd: bool = true,
+    pub override_squash: bool = false,
+}
+
+/// Summary returned by `compose_up`.
+@derive(Eq, Show)
+pub struct ComposeUpReport {
+    pub project_name: str,
+    pub started_services: Vec<str>,
+    pub built_images: Vec<str>,
+}
+
+/// Summary returned by `compose_down`.
+@derive(Eq, Show)
+pub struct ComposeDownReport {
+    pub project_name: str,
+    pub removed_containers: Vec<str>,
+}
+
+priv fn dfs_service(
+    name: str,
+    by_name: Map<str, ComposeService>,
+    mut visiting: Set<str>,
+    mut visited: Set<str>,
+    mut order: Vec<str>,
+) fails { ComposeError } {
+    if visited.contains(name) { return }
+    if visiting.contains(name) {
+        fail ComposeError.CycleDetected("circular depends_on involving service '$name'")
+    }
+    let .Some(svc) = by_name.lookup(name) else {
+        fail ComposeError.UnknownService("unknown compose service: $name")
+    }
+    visiting.insert(name.clone())
+    for dep in svc.depends_on {
+        dfs_service(dep, by_name, mut visiting, mut visited, mut order)?
+    }
+    let _ = visiting.remove(name)
+    visited.insert(name.clone())
+    order.push(name.clone())
+}
+
+/// Computes topological startup order respecting `depends_on` (dependencies first).
+pub fn plan_compose_order(spec: ComposeSpec, selected: [str]) -> Vec<str> fails { ComposeError } {
+    let by_name: Map<str, ComposeService> = Map.new()
+    for s in spec.services {
+        by_name.insert(s.name.clone(), s.clone())
+    }
+    let targets: Vec<str> = []
+    if selected.is_empty() {
+        for s in spec.services { targets.push(s.name.clone()) }
+    } else {
+        for n in selected { targets.push(n.clone()) }
+    }
+    let visiting: Set<str> = Set.new()
+    let visited: Set<str> = Set.new()
+    let order: Vec<str> = []
+    for t in targets {
+        dfs_service(t, by_name, mut visiting, mut visited, mut order)?
+    }
+    order
+}
+
+/// Brings up all (or selected) services in dependency order: builds missing images and creates/starts containers.
+pub fn compose_up(
+    store: vessel.store.Store,
+    mgr: vessel.runtime.ContainerManager,
+    spec: ComposeSpec,
+    project_dir: str,
+    opts: ComposeUpOptions,
+) -> ComposeUpReport needs { std.sys.Fs } fails { ComposeError } {
+    let order = plan_compose_order(spec, opts.selected_services)?
+    let by_name: Map<str, ComposeService> = Map.new()
+    for s in spec.services {
+        by_name.insert(s.name.clone(), s.clone())
+    }
+
+    let started: Vec<str> = []
+    let built: Vec<str> = []
+
+    for sname in order {
+        let .Some(svc) = by_name.lookup(sname) else {
+            fail ComposeError.UnknownService("missing service: $sname")
+        }
+        let img_tag = if svc.image.is_empty() {
+            "${spec.project_name}-${svc.name}:latest"
+        } else {
+            svc.image.clone()
+        }
+
+        // Build service image when `build:` is configured and image is missing or `--build` was requested.
+        if svc.build is .Some(bcfg) {
+            let need_build = opts.force_build || (try store.get_manifest(img_tag)).is_err()
+            if need_build {
+                let ctx = if bcfg.context == "." || bcfg.context.is_empty() {
+                    project_dir
+                } else {
+                    std.path.join(project_dir, bcfg.context)
+                }
+                let bf_path = if bcfg.dockerfile.is_empty() {
+                    let vf = std.path.join(ctx, "Vesselfile")
+                    if (try std.sys.Fs.exists(vf)).ok() == .Some(true) {
+                        vf
+                    } else {
+                        std.path.join(ctx, "Dockerfile")
+                    }
+                } else {
+                    std.path.join(ctx, bcfg.dockerfile)
+                }
+                let bf_src = std.sys.Fs.read_text(bf_path) catch {
+                    std.sys.IoError { .. } => fail ComposeError.Io("failed reading buildfile: $bf_path"),
+                    std.Malformed { .. } => fail ComposeError.Io("buildfile not UTF-8: $bf_path"),
+                }
+                let bspec = vessel.build.parse_buildfile(bf_path, bf_src) catch {
+                    e => fail ComposeError.Build(e),
+                }
+                let comp_override: Option<vessel.oci.LayerCompression> = if opts.override_zstd { .Some(.Zstd) } else { .None }
+                let squash_override: Option<bool> = if opts.override_squash { .Some(true) } else { .None }
+                let _ = vessel.build.build_image(
+                    store,
+                    bspec,
+                    ctx,
+                    vessel.build.BuildOptions {
+                        tag: img_tag.clone(),
+                        use_cache: true,
+                        override_compression: comp_override,
+                        override_squash: squash_override,
+                    },
+                ) catch {
+                    e => fail ComposeError.Build(e),
+                }
+                built.push(img_tag.clone())
+            }
+        }
+
+        let cid = if svc.container_name.is_empty() {
+            "${spec.project_name}-${svc.name}"
+        } else {
+            svc.container_name.clone()
+        }
+
+        // Recreate container cleanly if it already exists from an earlier compose run
+        if (try mgr.get(cid)).is_ok() {
+            mgr.remove(cid, true) catch {
+                e => fail ComposeError.Runtime(e),
+            }
+        }
+
+        let _ = mgr.create(
+            store,
+            cid,
+            img_tag,
+            svc.command,
+            svc.limits,
+            svc.isolation,
+            true,
+        ) catch {
+            e => fail ComposeError.Runtime(e),
+        }
+        let _ = mgr.set_metadata(
+            cid,
+            svc.ports,
+            svc.environment,
+            svc.volumes,
+            spec.project_name,
+            svc.name,
+        ) catch {
+            e => fail ComposeError.Runtime(e),
+        }
+        let _ = mgr.mark_running(cid, 1000 + started.len().to_u32()) catch {
+            e => fail ComposeError.Runtime(e),
+        }
+        mgr.append_log(cid, "[compose] service '${svc.name}' up (project=${spec.project_name}, ports=${std.text.join(svc.ports, ",")})") catch {
+            e => fail ComposeError.Runtime(e),
+        }
+        started.push(cid)
+    }
+
+    ComposeUpReport {
+        project_name: spec.project_name.clone(),
+        started_services: started,
+        built_images: built,
+    }
+}
+
+/// Lists all containers belonging to compose project `project_name`.
+pub fn compose_ps(mgr: vessel.runtime.ContainerManager, project_name: str) -> Vec<vessel.runtime.ContainerRecord> needs { std.sys.Fs } fails { ComposeError } {
+    let all = mgr.list() catch {
+        e => fail ComposeError.Runtime(e),
+    }
+    let matched: Vec<vessel.runtime.ContainerRecord> = []
+    for c in all {
+        if c.compose_project == project_name {
+            matched.push(c.clone())
+        }
+    }
+    matched
+}
+
+/// Stops and removes all containers belonging to `project_name`.
+pub fn compose_down(mgr: vessel.runtime.ContainerManager, project_name: str) -> ComposeDownReport needs { std.sys.Fs } fails { ComposeError } {
+    let members = compose_ps(mgr, project_name)?
+    let removed: Vec<str> = []
+    // Tear down in reverse order
+    let i = members.len()
+    while i > 0 {
+        i -= 1
+        let cid = members[i].id.clone()
+        if members[i].state == .Running || members[i].state == .Paused {
+            let _ = mgr.mark_stopped(cid, 0) catch {
+                e => fail ComposeError.Runtime(e),
+            }
+        }
+        mgr.remove(cid, true) catch {
+            e => fail ComposeError.Runtime(e),
+        }
+        removed.push(cid)
+    }
+    ComposeDownReport { project_name: project_name.clone(), removed_containers: removed }
+}

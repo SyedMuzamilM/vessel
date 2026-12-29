@@ -1,0 +1,108 @@
+namespace vessel.compose
+
+test "compose parser handles babysteps-style multi-service docker-compose.yml and variable defaults" {
+    let yml = """
+services:
+  db:
+    image: mongo:7
+    ports:
+      - '27017:27017'
+  api:
+    container_name: api
+    image: $${DOCKER_USERNAME:-babystepsorg}/api:$${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    ports:
+      - '8080:8080'
+    env_file:
+      - apps/api/.env
+    environment:
+      - LOG_FORMAT=string
+      - PORT=8080
+    depends_on:
+      - db
+    restart: unless-stopped
+"""
+    let env_vars: Map<str, str> = Map.new()
+    env_vars.insert("IMAGE_TAG", "v2")
+    let spec = parse_compose(yml, "babysteps", env_vars)?
+    assert spec.services.len() == 2
+    assert spec.services[1].name == "api"
+    assert spec.services[1].container_name == "api"
+    assert spec.services[1].image == "babystepsorg/api:v2"
+    assert spec.services[1].ports == ["8080:8080"]
+    assert spec.services[1].depends_on == ["db"]
+
+    let order = plan_compose_order(spec, ["api"])?
+    assert order == ["db", "api"]
+}
+
+test "compose DAG detects circular depends_on" {
+    let bad = """
+services:
+  a:
+    image: scratch
+    depends_on:
+      - b
+  b:
+    image: scratch
+    depends_on:
+      - a
+"""
+    let spec = parse_compose(bad, "bad", Map.new())?
+    assert (try plan_compose_order(spec, [])).is_err()
+}
+
+test "compose up -> ps -> down builds services, tracks metadata, and tears down cleanly on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/api")?
+        std.sys.write_text("/ws/api/server.js", "console.log('ok')")?
+        std.sys.write_text("/ws/api/Vesselfile", """
+vessel "1"
+compress zstd
+squash true
+stage runtime {
+    from "scratch"
+    copy "." "/app"
+    entrypoint ["node", "/app/server.js"]
+}
+""")?
+        let yml = """
+services:
+  api:
+    container_name: demo-api
+    build:
+      context: api
+      dockerfile: Vesselfile
+    ports:
+      - '8080:8080'
+    environment:
+      - PORT=8080
+    limits:
+      memory: 256m
+      cpu: 1.0
+      pids: 128
+"""
+        let spec = parse_compose(yml, "demo", Map.new())?
+        let store = vessel.store.Store.init("/store")?
+        let mgr = vessel.runtime.ContainerManager.init("/store")?
+
+        let up = compose_up(store, mgr, spec, "/ws", ComposeUpOptions {})?
+        assert up.started_services == ["demo-api"]
+        assert up.built_images == ["demo-api:latest"]
+
+        let running = compose_ps(mgr, "demo")?
+        assert running.len() == 1
+        assert running[0].state == .Running
+        assert running[0].ports == ["8080:8080"]
+        assert running[0].limits.memory_bytes == 268_435_456
+
+        let logs = mgr.read_logs("demo-api")?
+        assert logs.contains("service 'api' up")
+
+        let down = compose_down(mgr, "demo")?
+        assert down.removed_containers == ["demo-api"]
+        assert compose_ps(mgr, "demo")?.is_empty()
+    }
+}

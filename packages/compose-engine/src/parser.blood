@@ -1,0 +1,257 @@
+/// Pure-Blood Compose YAML parser supporting `docker-compose.yml`, `compose.yaml`, and `vessel-compose.yaml`.
+namespace vessel.compose
+
+/// Errors raised while parsing or orchestrating a Compose project.
+@derive(Eq, Show)
+pub enum ComposeError {
+    Parse { line: u64, message: str },
+    CycleDetected(str),
+    UnknownService(str),
+    Build(vessel.build.BuildError),
+    Runtime(vessel.runtime.RuntimeError),
+    Io(str),
+}
+
+/// Build configuration for a compose service.
+@derive(Eq, Show)
+pub struct ServiceBuild {
+    pub context: str = ".",
+    pub dockerfile: str = "",
+}
+
+/// Single service definition under `services:` in a Compose file.
+@derive(Eq, Show)
+pub struct ComposeService {
+    pub name: str,
+    pub container_name: str = "",
+    pub image: str = "",
+    pub build: Option<ServiceBuild> = .None,
+    pub ports: Vec<str> = [],
+    pub env_file: Vec<str> = [],
+    pub environment: Vec<str> = [],
+    pub volumes: Vec<str> = [],
+    pub depends_on: Vec<str> = [],
+    pub restart: str = "no",
+    pub command: Vec<str> = [],
+    pub limits: vessel.oci.ResourceLimits = vessel.oci.ResourceLimits {},
+    pub isolation: vessel.oci.IsolationMode = .Container,
+}
+
+/// Parsed multi-service Compose specification.
+@derive(Eq, Show)
+pub struct ComposeSpec {
+    pub project_name: str = "vessel-app",
+    pub services: Vec<ComposeService> = [],
+}
+
+priv fn count_indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    n
+}
+
+priv fn strip_yaml_comment(line: str) -> str {
+    let in_q: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_q != 0 {
+            if b == in_q { in_q = 0 }
+        } else if b == '"' || b == '\'' {
+            in_q = b
+        } else if b == '#' {
+            return line[0..i].trim()
+        }
+    }
+    line.trim()
+}
+
+/// Expands `${VAR:-default}` and `${VAR}` placeholders using `env_vars`.
+pub fn expand_compose_vars(input: str, env_vars: Map<str, str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < input.len() {
+        if i + 1 < input.len() && input.byte(i) == '$' && input.byte(i + 1) == '{' {
+            let close = input.find_from("}", i + 2) catch { NotFound { .. } => input.len() }
+            if close < input.len() {
+                let expr = input[i + 2..close]
+                if (try expr.find(":-")).ok() is .Some(sep) {
+                    let var_name = expr[0..sep]
+                    let fallback = expr[sep + 2..expr.len()]
+                    match env_vars.lookup(var_name) {
+                        .Some(v) => if v.is_empty() { out.push(fallback) } else { out.push(v) },
+                        .None => out.push(fallback),
+                    }
+                } else {
+                    match env_vars.lookup(expr) {
+                        .Some(v) => out.push(v),
+                        .None => {},
+                    }
+                }
+                i = close + 1
+                continue
+            }
+        }
+        out.push(input[i..i + 1])
+        i += 1
+    }
+    out
+}
+
+priv fn split_yaml_kv(text: str) -> Option<(str, str)> {
+    let .Some(colon) = (try text.find(":")).ok() else { return .None }
+    let key = vessel.build.unquote(text[0..colon].trim())
+    let val = if colon + 1 < text.len() { text[colon + 1..text.len()].trim() } else { "" }
+    .Some((key, val))
+}
+
+/// Parses a `docker-compose.yml`, `compose.yaml`, or `vessel-compose.yaml` file.
+pub fn parse_compose(src: str, project_name: str, env_vars: Map<str, str>) -> ComposeSpec fails { ComposeError } {
+    let spec = ComposeSpec { project_name: project_name.clone(), services: [] }
+    let in_services = false
+    let svc_indent: Option<u64> = .None
+    let prop_indent: Option<u64> = .None
+    let cur_prop = ""
+    let line_no: u64 = 0
+
+    for raw in src.lines() {
+        line_no += 1
+        let trimmed = strip_yaml_comment(raw)
+        if trimmed.is_empty() { continue }
+        let indent = count_indent(raw)
+
+        if indent == 0 {
+            if trimmed == "services:" {
+                in_services = true
+                svc_indent = .None
+                prop_indent = .None
+                cur_prop = ""
+            } else if trimmed.starts_with("name:") {
+                if split_yaml_kv(trimmed) is .Some((_, v)) {
+                    let expanded = expand_compose_vars(vessel.build.unquote(v), env_vars)
+                    if !expanded.is_empty() { spec.project_name = expanded }
+                }
+                in_services = false
+            } else {
+                in_services = false
+            }
+            continue
+        }
+
+        if !in_services { continue }
+
+        // First indented line inside `services:` defines the service-name indentation level.
+        let s_ind = match svc_indent {
+            .Some(v) => v,
+            .None => {
+                svc_indent = .Some(indent)
+                indent
+            },
+        }
+
+        if indent == s_ind && trimmed.ends_with(":") {
+            let sname = trimmed[0..trimmed.len() - 1].trim()
+            spec.services.push(ComposeService { name: sname })
+            prop_indent = .None
+            cur_prop = ""
+            continue
+        }
+
+        if spec.services.is_empty() { continue }
+        let si = spec.services.len() - 1
+
+        let p_ind = match prop_indent {
+            .Some(v) => v,
+            .None => {
+                prop_indent = .Some(indent)
+                indent
+            },
+        }
+
+        if indent == p_ind {
+            cur_prop = ""
+            if split_yaml_kv(trimmed) is .Some((k, raw_v)) {
+                let v = expand_compose_vars(vessel.build.unquote(raw_v), env_vars)
+                if k == "container_name" {
+                    spec.services[si].container_name = v
+                } else if k == "image" {
+                    spec.services[si].image = v
+                } else if k == "restart" {
+                    spec.services[si].restart = v
+                } else if k == "isolate" {
+                    spec.services[si].isolation = if v == "vm" || v == "microvm" { .MicroVm } else { .Container }
+                } else if k == "build" {
+                    if v.is_empty() {
+                        spec.services[si].build = .Some(ServiceBuild {})
+                        cur_prop = "build"
+                    } else {
+                        spec.services[si].build = .Some(ServiceBuild { context: v, dockerfile: "" })
+                    }
+                } else if k == "command" && !v.is_empty() {
+                    spec.services[si].command = match vessel.build.parse_json_string_array(raw_v) {
+                        .Some(arr) => arr,
+                        .None => vessel.build.split_tokens(v),
+                    }
+                } else if k == "ports" || k == "environment" || k == "env_file" || k == "volumes" || k == "depends_on" || k == "limits" {
+                    cur_prop = k
+                } else {
+                    cur_prop = k
+                }
+            }
+            continue
+        }
+
+        // Nested property or list item under `cur_prop`
+        if indent > p_ind {
+            if trimmed.starts_with("- ") {
+                let item = expand_compose_vars(vessel.build.unquote(trimmed[2..trimmed.len()].trim()), env_vars)
+                if cur_prop == "ports" {
+                    spec.services[si].ports.push(item)
+                } else if cur_prop == "environment" {
+                    spec.services[si].environment.push(item)
+                } else if cur_prop == "env_file" {
+                    spec.services[si].env_file.push(item)
+                } else if cur_prop == "volumes" {
+                    spec.services[si].volumes.push(item)
+                } else if cur_prop == "depends_on" {
+                    spec.services[si].depends_on.push(item)
+                }
+            } else if split_yaml_kv(trimmed) is .Some((nk, raw_nv)) {
+                let nv = expand_compose_vars(vessel.build.unquote(raw_nv), env_vars)
+                if cur_prop == "build" {
+                    let b = match spec.services[si].build {
+                        .Some(existing) => existing.clone(),
+                        .None => ServiceBuild {},
+                    }
+                    if nk == "context" { b.context = nv }
+                    else if nk == "dockerfile" { b.dockerfile = nv }
+                    spec.services[si].build = .Some(b)
+                } else if cur_prop == "environment" {
+                    spec.services[si].environment.push("${nk}=${nv}")
+                } else if cur_prop == "depends_on" {
+                    spec.services[si].depends_on.push(nk)
+                } else if cur_prop == "limits" {
+                    if nk == "memory" {
+                        if (try vessel.build.parse_byte_size(nv)).ok() is .Some(m) {
+                            spec.services[si].limits.memory_bytes = m
+                        }
+                    } else if nk == "cpu" {
+                        if (try vessel.build.parse_cpu_quota_us(nv)).ok() is .Some(c) {
+                            spec.services[si].limits.cpu_quota_us = c
+                        }
+                    } else if nk == "pids" {
+                        if (try std.num.parse_u64(nv)).ok() is .Some(p) {
+                            spec.services[si].limits.pids_max = p
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if spec.services.is_empty() {
+        fail ComposeError.Parse { line: 1, message: "compose file defines no services" }
+    }
+    spec
+}

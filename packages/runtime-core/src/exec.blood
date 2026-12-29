@@ -1,0 +1,156 @@
+/// Per-container log storage and process execution (`vessel run`, `vessel exec`, `vessel logs`).
+namespace vessel.runtime
+
+/// Result captured when executing a process inside a container bundle.
+@derive(Eq, Show)
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub elapsed_ms: u64,
+}
+
+priv fn log_file_of(mgr: ContainerManager, id: str) -> str {
+    std.path.join(std.path.join(std.path.join(mgr.root, "containers"), id), "logs.txt")
+}
+
+/// Appends a timestamp-free log line to `<root>/containers/<id>/logs.txt`.
+pub fn ContainerManager.append_log(mgr: ContainerManager, id: str, line: str) needs { std.sys.Fs } fails { RuntimeError } {
+    let p = log_file_of(mgr, id)
+    let prev = (try std.sys.Fs.read_text(p)).ok() ?? ""
+    let next = "${prev}${line}\n"
+    std.sys.Fs.write_atomic(p, std.bytes.of_str(next)) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing logs for $id"),
+    }
+}
+
+/// Reads all captured logs for container `id`.
+pub fn ContainerManager.read_logs(mgr: ContainerManager, id: str) -> str needs { std.sys.Fs } fails { RuntimeError } {
+    let _ = mgr.get(id)?
+    let p = log_file_of(mgr, id)
+    let exists = std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed checking logs for $id"),
+    }
+    if !exists { return "" }
+    std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed reading logs for $id"),
+        std.Malformed { .. } => fail RuntimeError.Malformed("container logs are not valid UTF-8"),
+    }
+}
+
+priv fn resolve_program_path(rootfs_dir: str, prog: str) -> str needs { std.sys.Fs } {
+    if prog.starts_with("/") {
+        let rel = prog[1..prog.len()].clone()
+        let in_rootfs = std.path.join(rootfs_dir, rel)
+        if (try std.sys.Fs.exists(in_rootfs)).ok() == .Some(true) {
+            return in_rootfs
+        }
+    }
+    prog.clone()
+}
+
+priv fn exit_code_of(exit: std.sys.Exit) -> i32 {
+    match exit {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => 128 + number.to_i32(),
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+/// Executes `argv` inside container `id`'s unpacked rootfs environment and captures stdout/stderr to container logs.
+pub fn ContainerManager.exec_in_bundle(
+    mgr: ContainerManager,
+    id: str,
+    argv: [str],
+    extra_env: [str],
+) -> ExecResult needs { std.sys.Fs, std.sys.Process } fails { RuntimeError } {
+    let rec = mgr.get(id)?
+    let cfg_path = std.path.join(rec.bundle_dir, "config.json")
+    let cfg_text = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("missing config.json for $id"),
+        std.Malformed { .. } => fail RuntimeError.Malformed("config.json is not UTF-8"),
+    }
+    let rt_cfg = vessel.oci.RuntimeConfig.decode_json(cfg_text) catch {
+        std.json.Bad { .. } => fail RuntimeError.Malformed("invalid config.json for $id"),
+    }
+
+    let final_argv: Vec<str> = []
+    if !argv.is_empty() {
+        for a in argv { final_argv.push(a.clone()) }
+    } else {
+        for a in rt_cfg.process.args { final_argv.push(a.clone()) }
+    }
+    if final_argv.is_empty() {
+        fail RuntimeError.Malformed("container '$id' has empty command argv")
+    }
+
+    let prog = resolve_program_path(rec.rootfs_dir, final_argv[0])
+    let cmd = std.sys.command(prog)
+    for i in 1..final_argv.len() {
+        cmd.args.push(final_argv[i].clone())
+    }
+
+    // Set working directory inside container rootfs if it exists, otherwise rootfs root
+    let rel_cwd = if rt_cfg.process.cwd.starts_with("/") {
+        rt_cfg.process.cwd[1..rt_cfg.process.cwd.len()].clone()
+    } else {
+        rt_cfg.process.cwd.clone()
+    }
+    let target_cwd = if rel_cwd.is_empty() {
+        rec.rootfs_dir.clone()
+    } else {
+        let candidate = std.path.join(rec.rootfs_dir, rel_cwd)
+        if (try std.sys.Fs.exists(candidate)).ok() == .Some(true) { candidate } else { rec.rootfs_dir.clone() }
+    }
+    cmd.cwd = target_cwd
+
+    // Merge container env + extra env + Vessel metadata
+    let env_list: Vec<str> = []
+    for e in rt_cfg.process.env { env_list.push(e.clone()) }
+    for e in rec.env { env_list.push(e.clone()) }
+    for e in extra_env { env_list.push(e.clone()) }
+    env_list.push("VESSEL_CONTAINER_ID=${rec.id}")
+    env_list.push("VESSEL_ROOTFS=${rec.rootfs_dir}")
+    cmd.env = .Some(env_list)
+
+    let out_res = try {
+        let out = std.sys.Process.run(cmd)?
+        ExecResult {
+            exit_code: exit_code_of(out.status),
+            stdout: out.stdout,
+            stderr: out.stderr,
+            elapsed_ms: out.elapsed_ms,
+        }
+    } catch {
+        std.sys.Nonzero { output } => ExecResult {
+            exit_code: exit_code_of(output.status),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            elapsed_ms: output.elapsed_ms,
+        },
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed executing '${final_argv[0]}' in container '$id'"),
+    }
+
+    if !out_res.stdout.is_empty() {
+        mgr.append_log(id, "[stdout] ${out_res.stdout.trim()}")?
+    }
+    if !out_res.stderr.is_empty() {
+        mgr.append_log(id, "[stderr] ${out_res.stderr.trim()}")?
+    }
+    out_res
+}
+
+/// Starts container `id`, executes its entrypoint/cmd, records logs, and updates lifecycle state.
+pub fn ContainerManager.run_container(
+    mgr: ContainerManager,
+    id: str,
+    override_cmd: [str],
+    extra_env: [str],
+) -> ExecResult needs { std.sys.Fs, std.sys.Process } fails { RuntimeError } {
+    let _ = mgr.mark_running(id, 1)?
+    mgr.append_log(id, "[vessel] container started")?
+    let res = mgr.exec_in_bundle(id, override_cmd, extra_env)?
+    let _ = mgr.mark_stopped(id, res.exit_code)?
+    mgr.append_log(id, "[vessel] container exited with code ${res.exit_code} (${res.elapsed_ms}ms)")?
+    res
+}

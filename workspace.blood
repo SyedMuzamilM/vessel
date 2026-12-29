@@ -6,6 +6,7 @@ Workspace {
         "packages/build-engine",
         "packages/oci-registry",
         "packages/runtime-core",
+        "packages/compose-engine",
         "apps/vessel",
     ]
 }
