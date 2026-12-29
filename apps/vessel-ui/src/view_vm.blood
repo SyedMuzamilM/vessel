@@ -1,51 +1,51 @@
-/// Apple Silicon `Virtualization.framework` Micro-VM editorial configuration view.
+/// `Engine & limits` view for Apple Silicon Micro-VM hardware caps, `virtio-balloon`, and boot cmdline.
 namespace vessel.ui
 
-/// Renders Micro-VM hardware caps, `virtio-balloon` control, and direct kernel boot cmdline.
+/// Renders Engine & Micro-VM resource limits and direct kernel boot configuration.
 pub fn draw_vm(s: AppState, p: Palette, mut v: ui.View<Msg>) {
-    v.col("vm-view", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
-        v.row("vm-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-            v.col("vh-t", ui.Box { gap: 4.0 }) { mut v =>
-                v.text("vh-kick", "APPLE SILICON HYPERVISOR", p.kicker)
-                v.text("vm-title", "Linux Micro-VM Configuration", p.heading)
-            }
-            v.space()
-            v.button_styled("vm-save", "Save Config & Entitlements", p.btn_primary, .SaveVm)
-        }
-
-        v.rect("vm-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
-
-        v.col("vm-card", ui.Box { w: .Fill, gap: 14.0, style: p.sheet }) { mut v =>
-            v.row("vm-cpu-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-                v.text("cpu-l", "vCPUs allocated", p.ink_2)
-                v.text("cpu-v", "${s.vm_cfg.cpus}", p.h2)
+    v.scroll("vm-scroll", ui.Box { w: .Fill, h: .Fill, style: p.bg_surface }) { mut v =>
+        v.col("vm-view", ui.Box { w: .Fill, pad: ui.Insets.all(22.0), gap: 16.0 }) { mut v =>
+            v.row("vm-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.col("vh-t", ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("vm-title", "ENGINE & LIMITS", p.headline_lg)
+                    v.text("vm-sub", "Apple Silicon Virtualization.framework Micro-VM & cgroups v2 defaults", p.muted)
+                }
                 v.space()
-                v.button_styled("cpu-dec", "- 1", p.btn_ghost, .DecVmCpus)
-                v.button_styled("cpu-inc", "+ 1", p.btn_ghost, .IncVmCpus)
+                v.button_styled("vm-save", "Save Config & Entitlements", p.btn_primary, .SaveVm)
             }
-            v.rect("r1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
-            v.row("vm-mem-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-                v.text("mem-l", "Dynamic memory ceiling", p.ink_2)
-                v.text("mem-v", "${s.vm_cfg.memory_mib} MiB", p.h2)
-                v.space()
-                v.button_styled("mem-cyc", "Cycle 512 / 1024 / 2048 MiB", p.btn_ghost, .CycleVmMem)
-            }
-            v.rect("r2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
-            v.row("vm-bal-row", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-                v.text("bal-l", "Virtio-Balloon RAM reclaim", p.ink_2)
-                v.text("bal-s", if s.vm_cfg.balloon_enabled { "ACTIVE" } else { "OFF" }, if s.vm_cfg.balloon_enabled { p.stamp_red } else { p.stamp_muted })
-                v.space()
-                v.button_styled("bal-tog", "Toggle", p.btn_ghost, .ToggleBalloon)
-            }
-        }
 
-        v.col("vm-boot", ui.Box { w: .Fill, gap: 8.0, style: p.code_sheet }) { mut v =>
-            v.text("boot-k", "DIRECT KERNEL BOOT  (ZERO BIOS / ZERO GRUB / ~200ms TARGET)", p.kicker)
-            v.rect("boot-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
-            v.text("b1", "kernel     ${s.vm_cfg.kernel_path}  (stripped ~5 MB ARM64 tinyconfig Image)", p.ink)
-            v.text("b2", "initramfs  ${s.vm_cfg.initrd_path}  (static Blood PID 1, zero systemd)", p.ink)
-            v.text("b3", "vsock      port ${s.vm_cfg.vsock_port}  (zero-TCP host <-> guest RPC)", p.ink)
-            v.text("b4", "cmdline    ${s.vm_cfg.kernel_cmdline()}", p.ink_2)
+            v.col("vm-card", ui.Box { w: .Fill, style: p.card_lowest }) { mut v =>
+                v.row("vm-cpu-row", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 14.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("cpu-l", "vCPUs allocated", p.muted)
+                    v.text("cpu-v", "${s.vm_cfg.cpus} cores", p.title_md)
+                    v.space()
+                    v.button_styled("cpu-dec", "- 1", p.btn_secondary, .DecVmCpus)
+                    v.button_styled("cpu-inc", "+ 1", p.btn_secondary, .IncVmCpus)
+                }
+                v.rect("r1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+                v.row("vm-mem-row", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 14.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("mem-l", "Dynamic memory ceiling", p.muted)
+                    v.text("mem-v", "${s.vm_cfg.memory_mib} MiB", p.title_md)
+                    v.space()
+                    v.button_styled("mem-cyc", "Cycle 512 / 1024 / 2048 MiB", p.btn_secondary, .CycleVmMem)
+                }
+                v.rect("r2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+                v.row("vm-bal-row", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 14.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text("bal-l", "Virtio-Balloon RAM reclaim", p.muted)
+                    v.text("bal-s", if s.vm_cfg.balloon_enabled { "ACTIVE" } else { "OFF" }, if s.vm_cfg.balloon_enabled { p.badge_crimson } else { p.badge_high })
+                    v.space()
+                    draw_switch(mut v, "bal-sw", s.vm_cfg.balloon_enabled, .ToggleBalloon, p)
+                }
+            }
+
+            v.col("vm-boot", ui.Box { w: .Fill, pad: ui.Insets.all(16.0), gap: 8.0, style: p.card_lowest }) { mut v =>
+                v.text("boot-k", "DIRECT KERNEL BOOT (ZERO BIOS / ZERO GRUB / ~200MS TARGET)", p.rose)
+                v.rect("boot-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+                v.text("b1", "kernel     ${s.vm_cfg.kernel_path}  (stripped ~5 MB ARM64 tinyconfig Image)", p.body)
+                v.text("b2", "initramfs  ${s.vm_cfg.initrd_path}  (static Blood PID 1, zero systemd)", p.body)
+                v.text("b3", "vsock      port ${s.vm_cfg.vsock_port}  (zero-TCP host <-> guest RPC)", p.body)
+                v.text("b4", "cmdline    ${s.vm_cfg.kernel_cmdline()}", p.muted)
+            }
         }
     }
 }

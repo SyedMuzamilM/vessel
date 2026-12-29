@@ -1,0 +1,53 @@
+/// Dedicated `Logs & shell` full-width stream view matching the Berth/Vessel dark aesthetic.
+namespace vessel.ui
+
+/// Renders a container selector bar and full-height stdout/stderr stream.
+pub fn draw_logs_view(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.col("logs-ws", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(22.0), gap: 16.0, style: p.bg_surface }) { mut v =>
+        v.row("lw-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("lw-h1", "LOGS & SHELL", p.headline_lg)
+            v.space()
+            v.button_styled("lw-clr", "Clear buffer", p.btn_secondary, .ClearLogs)
+            v.button_styled("lw-ref", "Refresh", p.btn_secondary, .Refresh)
+        }
+
+        // Container selector chips
+        v.row("lw-chips", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            for i in 0..s.containers.len() {
+                let c = s.containers[i]
+                let st = if i == s.selected_idx { p.chip_active } else { p.chip_idle }
+                v.button_styled("lc-${i}", c.id, st, .SelectContainer(i))
+            }
+        }
+
+        if s.selected_idx < s.containers.len() {
+            let c = s.containers[s.selected_idx]
+            v.col("lw-term", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0, style: p.card_lowest }) { mut v =>
+                v.row("lt-top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("lt-nm", "${c.id} (${c.image})", p.title_md)
+                    v.text("lt-st", c.uptime_label, if c.state == .Running { p.badge_crimson } else { p.badge_high })
+                    v.space()
+                    v.text("lt-cmd", "vessel exec ${c.id} /bin/sh", p.muted)
+                }
+                v.rect("lt-r", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+                v.scroll("lt-scr", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("lt-lines", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        if c.logs.is_empty() {
+                            v.text("le", "(no stdout/stderr output recorded yet)", p.muted)
+                        } else {
+                            for li in 0..c.logs.len() {
+                                let l = c.logs[li]
+                                let lst = if l.level == "WARN" { p.rose } else { p.success_txt }
+                                v.row("lr-${li}", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                                    v.text("t", l.ts, p.muted)
+                                    v.text("v", l.level, lst)
+                                    v.text("m", l.text, p.body)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

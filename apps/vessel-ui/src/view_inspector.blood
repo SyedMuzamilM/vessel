@@ -1,0 +1,178 @@
+/// Right `376pt` Quick-Inspect Drawer with underlined `Overview | Live logs | Env` tabs & crimson sparkline.
+namespace vessel.ui
+
+priv fn draw_inspect_tab_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    t: InspectTab,
+    p: Palette,
+) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.button_styled("b", label, if active { p.tab_active } else { p.tab_idle }, .SetInspectTab(t))
+        v.rect("ul", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: if active { p.crimson_bar } else { p.trans_bar } })
+    }
+}
+
+priv fn draw_log_lines(mut v: ui.View<Msg>, key: str, logs: [LogEntry], p: Palette) {
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.all(10.0), gap: 5.0, style: p.card_low }) { mut v =>
+        if logs.is_empty() {
+            v.text("empty", "(no logs captured yet)", p.muted)
+        } else {
+            for i in 0..logs.len() {
+                let l = logs[i]
+                let lvl_st = if l.level == "WARN" { p.rose } else { p.success_txt }
+                v.row("ll-${i}", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    v.text("ts", l.ts, p.muted)
+                    v.text("lv", l.level, lvl_st)
+                    v.text("tx", l.text, p.body)
+                }
+            }
+        }
+    }
+}
+
+/// Renders the `376pt` right Quick-Inspect drawer for the currently selected container.
+pub fn draw_inspector_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.col("inspector", ui.Box { w: .Fixed { pt: 376.0 }, h: .Fill, pad: ui.Insets.all(20.0), gap: 14.0, style: p.bg_lowest }) { mut v =>
+        if s.containers.is_empty() || s.selected_idx >= s.containers.len() {
+            v.text("no-sel", "Select a container to inspect.", p.muted)
+            return
+        }
+        let idx = s.selected_idx
+        let c = s.containers[idx]
+        let is_up = c.state == .Running
+        let dot_st = if is_up { p.dot_success } else if c.exit_code != 0 { p.dot_crimson } else { p.dot_muted }
+
+        // Inspector Header
+        v.col("ins-head", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            v.row("ins-top", ui.Box { w: .Fill, align: .Start, gap: 8.0 }) { mut v =>
+                v.col("ins-id", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.row("ins-nm", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.rect("idot", ui.Box { w: .Fixed { pt: 9.0 }, h: .Fixed { pt: 9.0 }, style: dot_st })
+                        v.text("iname", c.id, p.headline_md)
+                    }
+                    v.text("iimg", "${c.image} · sha256:${c.short_digest}", p.muted)
+                }
+                v.text("iup", c.uptime_label, if is_up { p.badge_crimson } else if c.exit_code != 0 { p.badge_error } else { p.badge_high })
+            }
+
+            // Quick Action Row
+            v.row("ins-acts", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.button_styled("ins-sh", "Open shell", p.btn_secondary, .SelectTab(.LogsShell))
+                v.button_styled("ins-rs", "Restart", p.btn_secondary, .RestartContainer(idx))
+                if is_up {
+                    v.button_styled("ins-st", "Stop", p.btn_secondary_rose, .StopContainer(idx))
+                } else {
+                    v.button_styled("ins-go", "Start", p.btn_primary, .StartContainer(idx))
+                }
+            }
+        }
+
+        v.rect("ih-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+
+        // Signature blood-lang.org Underlined Tab Bar
+        v.row("ins-tabs", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+            draw_inspect_tab_btn(mut v, "it-ov", "OVERVIEW", s.inspect_tab == .Overview, .Overview, p)
+            draw_inspect_tab_btn(mut v, "it-lg", "LIVE LOGS", s.inspect_tab == .LiveLogs, .LiveLogs, p)
+            draw_inspect_tab_btn(mut v, "it-ev", "ENV (${c.env.len()})", s.inspect_tab == .Env, .Env, p)
+        }
+
+        v.rect("it-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+
+        // Active Inspector Panel
+        v.scroll("ins-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            match s.inspect_tab {
+                .Overview => {
+                    v.col("ov-panel", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                        // Published Ports
+                        v.col("ports-sec", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.text("pl", "PUBLISHED PORTS", p.muted)
+                            if c.ports.is_empty() {
+                                v.text("p0", "No published host ports", p.muted)
+                            } else {
+                                v.row("p-row", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                                    for pi in 0..c.ports.len() {
+                                        v.text("pc-${pi}", c.ports[pi], p.port_chip)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Live Resource Sparkline Card
+                        v.col("spark-card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 10.0, style: p.card_low }) { mut v =>
+                            v.row("sp-top", ui.Box { w: .Fill }) { mut v =>
+                                v.text("sl", "Resource telemetry", p.title_md)
+                                v.space()
+                                v.text("sr", "Last 60s", p.muted)
+                            }
+                            draw_sparkline(mut v, "spark-${idx}", c.cpu_pct_x10)
+                            v.rect("sp-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+                            v.row("sp-foot", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                                v.col("sf1", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.text("l", "CPU USAGE", p.muted)
+                                    v.text("v", fmt_cpu(c.cpu_pct_x10), p.title_md)
+                                }
+                                v.col("sf2", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.text("l", "MEMORY", p.muted)
+                                    v.text("v", "${fmt_mb(c.mem_used_mb)} / ${c.mem_limit_label}", p.title_md)
+                                }
+                            }
+                        }
+
+                        // Tail Logs Preview
+                        v.col("tail-sec", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            v.row("tl-head", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                v.text("tl", "TAIL LOGS", p.muted)
+                                v.space()
+                                v.text("fl", "Follow", p.muted)
+                                draw_switch(mut v, "follow-sw", s.follow_logs, .ToggleFollowLogs, p)
+                            }
+                            draw_log_lines(mut v, "tail-box", c.logs, p)
+                        }
+                    }
+                },
+                .LiveLogs => {
+                    v.col("logs-panel", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("lp-top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            v.text("ll", "STREAM · STDOUT/STDERR", p.muted)
+                            v.space()
+                            v.button_styled("lp-clr", "Clear buffer", p.btn_ghost_link, .ClearLogs)
+                        }
+                        draw_log_lines(mut v, "full-logs-box", c.logs, p)
+                    }
+                },
+                .Env => {
+                    v.col("env-panel", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text("el", "RUNTIME ENVIRONMENT", p.muted)
+                        v.col("env-box", ui.Box { w: .Fill, style: p.card_low }) { mut v =>
+                            if c.env.is_empty() {
+                                v.col("ev0", ui.Box { pad: ui.Insets.all(12.0) }) { mut v =>
+                                    v.text("em", "No custom environment variables configured.", p.muted)
+                                }
+                            } else {
+                                for ei in 0..c.env.len() {
+                                    if ei > 0 {
+                                        v.rect("ed-${ei}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+                                    }
+                                    let pair = c.env[ei]
+                                    let (ek, ev) = match (try pair.find("=")).ok() {
+                                        .Some(eq) => (pair[0..eq].clone(), pair[eq + 1..pair.len()].clone()),
+                                        .None => (pair.clone(), ""),
+                                    }
+                                    v.row("er-${ei}", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 9.0), gap: 10.0 }) { mut v =>
+                                        v.text("k", ek, p.muted)
+                                        v.space()
+                                        let v_st = if ek.contains("URL") { p.rose } else { p.body }
+                                        v.text("v", ev, v_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    }
+}

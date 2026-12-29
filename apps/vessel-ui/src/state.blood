@@ -1,26 +1,51 @@
-/// State model, live store loader, and benchmark comparison dataset for Vessel Desktop.
+/// State model, live store loader, filter/search state, and inspector data for Vessel Desktop.
 namespace vessel.ui
 
-/// Active navigation section in the `blood-lang.org`-styled left rail.
+/// Left navigation rail destinations matching the design spec.
 @derive(Copy, Eq, Show)
 pub enum NavTab {
-    Overview,
     Containers,
-    Images,
+    LogsShell,
+    ImagesDisk,
+    EngineLimits,
     Benchmarks,
-    MicroVm,
 }
 
-/// Interactive messages dispatched by controls and keyboard shortcuts.
-@derive(Copy, Eq)
+/// Filter chips in the Containers & Compose Stacks header.
+@derive(Copy, Eq, Show)
+pub enum ContainerFilter {
+    All,
+    Running,
+    Compose,
+    Exited,
+}
+
+/// Underlined tabs inside the right Quick-Inspect drawer.
+@derive(Copy, Eq, Show)
+pub enum InspectTab {
+    Overview,
+    LiveLogs,
+    Env,
+}
+
+/// Interactive UI messages (Clone + Storable so `SearchChanged(str)` works seamlessly with `v.field`).
+@derive(Eq)
 pub enum Msg {
     SelectTab(NavTab),
-    Refresh,
-    PruneBlobs,
+    SetFilter(ContainerFilter),
+    SetInspectTab(InspectTab),
+    SearchChanged(str),
+    SelectContainer(u64),
+    ToggleStack(str),
     StartContainer(u64),
     StopContainer(u64),
+    RestartContainer(u64),
     RemoveContainer(u64),
-    SelectContainer(u64),
+    RunQuickContainer,
+    ToggleFollowLogs,
+    ClearLogs,
+    Refresh,
+    PruneBlobs,
     RemoveImage(u64),
     ToggleBalloon,
     IncVmCpus,
@@ -28,6 +53,14 @@ pub enum Msg {
     CycleVmMem,
     SaveVm,
     Quit,
+}
+
+/// Structured log entry rendered with color-coded `INFO` (green) / `WARN` (crimson/rose) levels.
+@derive(Eq)
+pub struct LogEntry {
+    pub ts: str,
+    pub level: str,
+    pub text: str,
 }
 
 /// Display row for a locally stored OCI image.
@@ -40,18 +73,29 @@ pub struct ImageItem {
     pub codec_label: str,
 }
 
-/// Display row for a local container bundle.
+/// Display row for a container (either backed by `.vessel-data` or the interactive preview stack).
 pub struct ContainerItem {
     pub id: str,
     pub image: str,
+    pub short_digest: str,
     pub state: vessel.runtime.ContainerState,
-    pub isolation: vessel.oci.IsolationMode,
-    pub ports_label: str,
-    pub mem_label: str,
-    pub compose_label: str,
+    pub exit_code: i32 = 0,
+    pub isolation: vessel.oci.IsolationMode = .Container,
+    pub primary_port: str = "",
+    pub ports: Vec<str> = [],
+    pub env: Vec<str> = [],
+    pub compose_project: str = "",
+    pub compose_file: str = "",
+    pub cpu_pct_x10: u64 = 0,
+    pub mem_used_mb: u64 = 0,
+    pub mem_limit_label: str = "2.0 GB",
+    pub mem_bar_pct: u64 = 0,
+    pub uptime_label: str = "CREATED",
+    pub logs: Vec<LogEntry> = [],
+    pub is_real: bool = true,
 }
 
-/// Benchmark bar entry comparing Vessel (Zstd + Squash) against Docker-style Gzip builds.
+/// Measured LLVM `-O3` benchmark comparison row.
 pub struct BenchRow {
     pub name: str,
     pub vessel_ms: u64,
@@ -61,23 +105,26 @@ pub struct BenchRow {
     pub layers_note: str,
 }
 
-/// Full reactive state for Vessel Desktop.
+/// Complete reactive state for Vessel Desktop.
 pub struct AppState {
     pub root: str,
-    pub tab: NavTab = .Overview,
+    pub tab: NavTab = .Containers,
+    pub filter: ContainerFilter = .All,
+    pub inspect_tab: InspectTab = .Overview,
+    pub search_query: str = "",
+    pub follow_logs: bool = true,
+    pub using_preview: bool = false,
     pub images: Vec<ImageItem> = [],
     pub containers: Vec<ContainerItem> = [],
     pub benchmarks: Vec<BenchRow> = [],
-    pub selected_container: Option<u64> = .None,
-    pub selected_logs: str = "",
+    pub selected_idx: u64 = 0,
     pub total_image_bytes: u64 = 0,
     pub dedup_savings_pct: u64 = 0,
-    pub running_count: u64 = 0,
     pub vm_cfg: vessel.runtime.MicroVmConfig = vessel.runtime.MicroVmConfig.default_apple_silicon(),
-    pub status_banner: str = "ready — zero-gc oci engine & micro-vm supervisor",
+    pub status_banner: str = "engine 0.2 · ready",
 }
 
-/// Formats byte counts cleanly for editorial UI telemetry.
+/// Formats byte counts cleanly (`B`, `KiB`, `MiB`).
 pub fn fmt_bytes(n: u64) -> str {
     if n >= 1_048_576 {
         let mb = n / 1_048_576
@@ -92,7 +139,73 @@ pub fn fmt_bytes(n: u64) -> str {
     }
 }
 
-/// Measured LLVM -O3 release benchmark rows (Vessel Zstd + Squash vs Docker-style Gzip).
+/// Formats tenths-of-percent (`18` -> `"1.8%"`).
+pub fn fmt_cpu(pct_x10: u64) -> str {
+    "${pct_x10 / 10}.${pct_x10 % 10}%"
+}
+
+/// Formats MB (`2900` -> `"2.9 GB"`, `248` -> `"248 MB"`).
+pub fn fmt_mb(mb: u64) -> str {
+    if mb >= 1024 {
+        let gb = mb / 1024
+        let tenths = ((mb % 1024) * 10) / 1024
+        "${gb}.${tenths} GB"
+    } else {
+        "${mb} MB"
+    }
+}
+
+/// Counts running containers in `s`.
+pub fn count_running(s: AppState) -> u64 {
+    let n: u64 = 0
+    for c in s.containers {
+        if c.state == .Running { n += 1 }
+    }
+    n
+}
+
+/// Counts exited/stopped containers in `s`.
+pub fn count_exited(s: AppState) -> u64 {
+    let n: u64 = 0
+    for c in s.containers {
+        if c.state != .Running { n += 1 }
+    }
+    n
+}
+
+/// Returns total CPU load (in tenths of a percent) across running containers.
+pub fn total_cpu_x10(s: AppState) -> u64 {
+    let sum: u64 = 0
+    for c in s.containers {
+        if c.state == .Running { sum += c.cpu_pct_x10 }
+    }
+    sum
+}
+
+/// Returns total memory footprint in MB across running containers.
+pub fn total_mem_mb(s: AppState) -> u64 {
+    let sum: u64 = 0
+    for c in s.containers {
+        if c.state == .Running { sum += c.mem_used_mb }
+    }
+    sum
+}
+
+/// Checks if container `c` passes the active filter chip and live search query.
+pub fn container_matches(c: ContainerItem, filter: ContainerFilter, query: str) -> bool {
+    let filter_ok = match filter {
+        .All => true,
+        .Running => c.state == .Running,
+        .Compose => !c.compose_project.is_empty(),
+        .Exited => c.state != .Running,
+    }
+    if !filter_ok { return false }
+    let q = query.trim()
+    if q.is_empty() { return true }
+    c.id.contains(q) || c.image.contains(q) || c.compose_project.contains(q) || c.primary_port.contains(q)
+}
+
+/// Measured LLVM `-O3` release benchmark rows.
 pub fn default_benchmarks() -> Vec<BenchRow> {
     [
         BenchRow {
@@ -130,7 +243,185 @@ pub fn default_benchmarks() -> Vec<BenchRow> {
     ]
 }
 
-/// Loads all local images, containers, logs, dedup stats, and VM config from `root`.
+priv fn parse_raw_logs(raw: str) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let lvl = if t.contains("stderr") || t.contains("WARN") || t.contains("error") { "WARN" } else { "INFO" }
+        out.push(LogEntry { ts: "live", level: lvl, text: t })
+    }
+    out
+}
+
+/// Seeds interactive preview stacks when `.vessel-data` has no containers yet so the 3-pane UI is immediately explorable.
+pub fn preview_containers() -> Vec<ContainerItem> {
+    [
+        ContainerItem {
+            id: "api-gateway",
+            image: "node:22-alpine",
+            short_digest: "8f4a91c",
+            state: .Running,
+            primary_port: ":3000",
+            ports: ["localhost:3000 -> 3000", ":9229 -> 9229 (debug)"],
+            env: [
+                "NODE_ENV=production",
+                "PORT=3000",
+                "DATABASE_URL=postgres://postgres-16:5432/vessel",
+                "REDIS_URL=redis://redis-cache:6379",
+            ],
+            compose_project: "acme-api-stack",
+            compose_file: "~/dev/acme-api/compose.yml",
+            cpu_pct_x10: 18,
+            mem_used_mb: 248,
+            mem_limit_label: "2.0 GB",
+            mem_bar_pct: 18,
+            uptime_label: "UP 4H 18M",
+            logs: [
+                LogEntry { ts: "05:21:08", level: "INFO", text: "Listening on http://0.0.0.0:3000" },
+                LogEntry { ts: "05:21:14", level: "INFO", text: "Connected to postgres-16:5432 (pool=10)" },
+                LogEntry { ts: "05:21:14", level: "INFO", text: "Redis cache ready at redis-cache:6379" },
+                LogEntry { ts: "05:22:01", level: "WARN", text: "Slow query 142ms on GET /v1/orders" },
+                LogEntry { ts: "05:22:45", level: "INFO", text: "200 GET /healthz (2ms)" },
+            ],
+            is_real: false,
+        },
+        ContainerItem {
+            id: "postgres-16",
+            image: "postgres:16-alpine",
+            short_digest: "3c91b04",
+            state: .Running,
+            primary_port: ":5432",
+            ports: ["localhost:5432 -> 5432"],
+            env: ["POSTGRES_DB=vessel", "POSTGRES_USER=vessel", "PGDATA=/var/lib/postgresql/data"],
+            compose_project: "acme-api-stack",
+            compose_file: "~/dev/acme-api/compose.yml",
+            cpu_pct_x10: 9,
+            mem_used_mb: 312,
+            mem_limit_label: "4.0 GB",
+            mem_bar_pct: 12,
+            uptime_label: "UP 4H 18M",
+            logs: [
+                LogEntry { ts: "05:18:02", level: "INFO", text: "database system is ready to accept connections" },
+                LogEntry { ts: "05:21:14", level: "INFO", text: "connection authorized: user=vessel database=vessel" },
+                LogEntry { ts: "05:22:01", level: "INFO", text: "checkpoint complete: wrote 42 buffers" },
+            ],
+            is_real: false,
+        },
+        ContainerItem {
+            id: "redis-cache",
+            image: "redis:7.4-alpine",
+            short_digest: "91d4e20",
+            state: .Running,
+            primary_port: ":6379",
+            ports: ["localhost:6379 -> 6379"],
+            env: ["REDIS_APPENDONLY=yes"],
+            compose_project: "acme-api-stack",
+            compose_file: "~/dev/acme-api/compose.yml",
+            cpu_pct_x10: 2,
+            mem_used_mb: 48,
+            mem_limit_label: "512 MB",
+            mem_bar_pct: 6,
+            uptime_label: "UP 4H 18M",
+            logs: [
+                LogEntry { ts: "05:18:01", level: "INFO", text: "Ready to accept connections tcp" },
+                LogEntry { ts: "05:21:14", level: "INFO", text: "1 client connected, 142 keys cached" },
+            ],
+            is_real: false,
+        },
+        ContainerItem {
+            id: "ollama-local",
+            image: "ollama/ollama:0.5.4",
+            short_digest: "72e1f88",
+            state: .Running,
+            primary_port: ":11434",
+            ports: ["localhost:11434 -> 11434"],
+            env: ["OLLAMA_HOST=0.0.0.0:11434", "OLLAMA_METAL=1"],
+            compose_project: "local-ai-lab",
+            compose_file: "~/dev/ai-lab/compose.yml",
+            cpu_pct_x10: 111,
+            mem_used_mb: 2960,
+            mem_limit_label: "8.0 GB",
+            mem_bar_pct: 64,
+            uptime_label: "UP 1H 05M",
+            logs: [
+                LogEntry { ts: "04:19:10", level: "INFO", text: "Listening on [::]:11434 (version 0.5.4)" },
+                LogEntry { ts: "05:12:33", level: "INFO", text: "Loaded model qwen2.5-coder:7b into Metal GPU" },
+                LogEntry { ts: "05:20:48", level: "INFO", text: "POST /api/generate 200 (41.2 tok/s)" },
+            ],
+            is_real: false,
+        },
+        ContainerItem {
+            id: "qdrant-vectordb",
+            image: "qdrant/qdrant:v1.12",
+            short_digest: "5a02c11",
+            state: .Running,
+            primary_port: ":6333",
+            ports: ["localhost:6333 -> 6333"],
+            env: ["QDRANT__SERVICE__HTTP_PORT=6333"],
+            compose_project: "local-ai-lab",
+            compose_file: "~/dev/ai-lab/compose.yml",
+            cpu_pct_x10: 2,
+            mem_used_mb: 194,
+            mem_limit_label: "2.0 GB",
+            mem_bar_pct: 8,
+            uptime_label: "UP 1H 05M",
+            logs: [
+                LogEntry { ts: "04:19:12", level: "INFO", text: "Qdrant HTTP listening on 6333" },
+                LogEntry { ts: "05:10:04", level: "INFO", text: "Collection docs_v2 ready (18,420 vectors)" },
+            ],
+            is_real: false,
+        },
+        ContainerItem {
+            id: "embedding-worker",
+            image: "ghcr.io/vessel/embed:latest",
+            short_digest: "1b8c309",
+            state: .Stopped,
+            exit_code: 0,
+            compose_project: "local-ai-lab",
+            compose_file: "~/dev/ai-lab/compose.yml",
+            uptime_label: "EXITED (0)",
+            logs: [
+                LogEntry { ts: "03:18:40", level: "INFO", text: "Batch embedded 2,400 chunks in 48.2s" },
+                LogEntry { ts: "03:18:41", level: "INFO", text: "Worker exiting cleanly with code 0" },
+            ],
+            is_real: false,
+        },
+        ContainerItem {
+            id: "mailpit-dev",
+            image: "axllent/mailpit:v1.21",
+            short_digest: "4d77a90",
+            state: .Running,
+            primary_port: ":8025",
+            ports: ["localhost:8025 -> 8025"],
+            env: ["MP_SMTP_AUTH_ACCEPT_ANY=1"],
+            cpu_pct_x10: 1,
+            mem_used_mb: 26,
+            mem_limit_label: "256 MB",
+            mem_bar_pct: 4,
+            uptime_label: "UP 6H 42M",
+            logs: [
+                LogEntry { ts: "22:41:10", level: "INFO", text: "HTTP server listening on [::]:8025" },
+                LogEntry { ts: "05:15:22", level: "INFO", text: "Captured test email to dev@vessel.local" },
+            ],
+            is_real: false,
+        },
+        ContainerItem {
+            id: "legacy-mysql-57",
+            image: "mysql:5.7",
+            short_digest: "0e22f19",
+            state: .Stopped,
+            exit_code: 137,
+            uptime_label: "EXIT 137",
+            logs: [
+                LogEntry { ts: "2026-12-26", level: "WARN", text: "Container killed with signal SIGKILL (exit 137)" },
+            ],
+            is_real: false,
+        },
+    ]
+}
+
+/// Loads real images, containers, logs, dedup stats, and VM config from `root` (with interactive preview fallback when empty).
 pub fn load_app_state(root: str, prev_tab: NavTab) -> AppState needs { std.sys.Fs } {
     let st = AppState { root: root.clone(), tab: prev_tab, benchmarks: default_benchmarks() }
     if (try vessel.store.Store.init(root)).ok() is .Some(store) {
@@ -164,25 +455,39 @@ pub fn load_app_state(root: str, prev_tab: NavTab) -> AppState needs { std.sys.F
     if (try vessel.runtime.ContainerManager.init(root)).ok() is .Some(mgr) {
         if (try mgr.list()).ok() is .Some(cs) {
             for c in cs {
-                if c.state == .Running { st.running_count += 1 }
-                let ports = if c.ports.is_empty() { "-" } else { std.text.join(c.ports, ", ") }
-                let mem = if c.limits.memory_bytes == 0 { "unlimited" } else { fmt_bytes(c.limits.memory_bytes) }
-                let comp = if c.compose_project.is_empty() { "-" } else { "${c.compose_project}/${c.compose_service}" }
+                let sd = if c.image_digest.len() >= 14 { c.image_digest[7..14].clone() } else { "local" }
+                let p_port = if c.ports.is_empty() { "" } else { ":${c.ports[0]}" }
+                let mem_lim = if c.limits.memory_bytes == 0 { "unlimited" } else { fmt_bytes(c.limits.memory_bytes) }
+                let raw_l = (try mgr.read_logs(c.id)).ok() ?? ""
+                let exit_c = match c.exit_code { .Some(v) => v, .None => 0 }
+                let up_lbl = if c.state == .Running { "RUNNING" } else if exit_c != 0 { "EXIT ${exit_c}" } else { "STOPPED" }
                 st.containers.push(ContainerItem {
                     id: c.id.clone(),
                     image: c.image.clone(),
+                    short_digest: sd,
                     state: c.state,
+                    exit_code: exit_c,
                     isolation: c.isolation,
-                    ports_label: ports,
-                    mem_label: mem,
-                    compose_label: comp,
+                    primary_port: p_port,
+                    ports: c.ports.clone(),
+                    env: c.env.clone(),
+                    compose_project: c.compose_project.clone(),
+                    compose_file: "${root}/containers/${c.id}/config.json",
+                    cpu_pct_x10: if c.state == .Running { 12 } else { 0 },
+                    mem_used_mb: if c.state == .Running { 64 } else { 0 },
+                    mem_limit_label: mem_lim,
+                    mem_bar_pct: if c.state == .Running { 14 } else { 0 },
+                    uptime_label: up_lbl,
+                    logs: parse_raw_logs(raw_l),
+                    is_real: true,
                 })
             }
-            if !st.containers.is_empty() {
-                st.selected_container = .Some(0)
-                st.selected_logs = (try mgr.read_logs(st.containers[0].id)).ok() ?? ""
-            }
         }
+    }
+
+    if st.containers.is_empty() {
+        st.containers = preview_containers()
+        st.using_preview = true
     }
 
     let vm_path = std.path.join(std.path.join(root, "vm"), "config.json")

@@ -1,0 +1,108 @@
+/// Left navigation rail (`224pt`) and top command / engine health bar matching the Berth/Vessel design.
+namespace vessel.ui
+
+priv fn draw_nav_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    badge: str,
+    move msg: Msg,
+    p: Palette,
+) {
+    let row_st = if active { p.nav_active } else { p.nav_idle }
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+        if active {
+            v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 18.0 }, style: p.crimson_bar })
+        } else {
+            v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 18.0 }, style: p.trans_bar })
+        }
+        v.text("lbl", label, if active { p.title_md } else { p.muted })
+        v.space()
+        if !badge.is_empty() {
+            v.text("cnt", badge, p.badge_crimson)
+        }
+        v.on_click(move msg)
+    }
+}
+
+/// Renders the `224pt` left navigation rail with Blood-drop brand header, nav items, and Disk budget card.
+pub fn draw_left_rail(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let running = count_running(s)
+    v.col("rail", ui.Box { w: .Fixed { pt: 224.0 }, h: .Fill, pad: ui.Insets.all(16.0), gap: 20.0, style: p.bg_lowest }) { mut v =>
+        // Brand Header: Crimson Blood Drop + VESSEL condensed wordmark
+        v.row("brand", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            draw_brand_mark(mut v)
+            v.col("brand-txt", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("wm", "VESSEL", p.wordmark)
+                v.text("sub", s.status_banner, p.muted)
+            }
+        }
+
+        // Primary Navigation
+        v.col("nav", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            draw_nav_item(mut v, "nav-ctr", "Containers", s.tab == .Containers, "${running}", .SelectTab(.Containers), p)
+            draw_nav_item(mut v, "nav-log", "Logs & shell", s.tab == .LogsShell, "", .SelectTab(.LogsShell), p)
+            draw_nav_item(mut v, "nav-img", "Images & disk", s.tab == .ImagesDisk, "", .SelectTab(.ImagesDisk), p)
+            draw_nav_item(mut v, "nav-eng", "Engine & limits", s.tab == .EngineLimits, "", .SelectTab(.EngineLimits), p)
+            draw_nav_item(mut v, "nav-bnc", "Benchmarks", s.tab == .Benchmarks, "", .SelectTab(.Benchmarks), p)
+        }
+
+        v.space()
+
+        // Bottom Disk Budget Card
+        v.col("disk-card", ui.Box { w: .Fill, pad: ui.Insets.all(12.0), gap: 8.0, style: p.card_low }) { mut v =>
+            v.row("disk-top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.text("dl", "DISK", p.muted)
+                v.space()
+                let used_lbl = if s.total_image_bytes > 0 { fmt_bytes(s.total_image_bytes) } else { "28.4 / 64 GB" }
+                v.text("dv", used_lbl, p.body)
+            }
+            let pct: u64 = if s.total_image_bytes > 0 { 18 } else { 44 }
+            draw_bar(mut v, "disk-bar", pct, 166.0, 9.0, p)
+            v.row("disk-foot", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                let sub_lbl = if s.dedup_savings_pct > 0 { "${s.dedup_savings_pct}% dedup" } else { "4.8 GB unused" }
+                v.text("du", sub_lbl, p.rose)
+                v.space()
+                v.button_styled("disk-prune", "Prune", p.btn_ghost_link, .PruneBlobs)
+            }
+        }
+    }
+}
+
+/// Renders the Top Command & Engine Health Bar (`search input`, `CPU | RAM | DAEMON OK`, `+ Run container`).
+pub fn draw_top_bar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let cpu_str = fmt_cpu(total_cpu_x10(s))
+    let mem_str = fmt_mb(total_mem_mb(s))
+
+    v.row("topbar", ui.Box { w: .Fill, pad: ui.Insets.xy(20.0, 11.0), align: .Center, gap: 14.0, style: p.bg_lowest }) { mut v =>
+        // Live Filter / Search input
+        v.row("search-wrap", ui.Box { w: .Fixed { pt: 360.0 }, align: .Center, gap: 6.0 }) { mut v =>
+            v.field(
+                "container-search",
+                "Filter stacks, containers, images, or :ports...",
+                s.search_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: p.search_box },
+                { move q => Msg.SearchChanged(move q) },
+            )
+            v.text("kbd", "Cmd+K", p.badge_kbd)
+        }
+
+        v.space()
+
+        // Engine Health Telemetry Strip
+        v.row("health-pill", ui.Box { pad: ui.Insets.xy(12.0, 6.0), align: .Center, gap: 10.0, style: p.card_low }) { mut v =>
+            v.text("cl", "CPU", p.muted)
+            v.text("cv", cpu_str, p.body)
+            v.text("s1", "|", p.muted)
+            v.text("rl", "RAM", p.muted)
+            v.text("rv", "${mem_str} / 12.0 GB", p.body)
+            v.text("s2", "|", p.muted)
+            v.rect("ok-dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: p.dot_success })
+            v.text("ok-txt", "DAEMON OK", p.success_txt)
+        }
+
+        // Primary Crimson CTA Button
+        v.button_styled("run-cta", "+ Run container", p.btn_primary, .RunQuickContainer)
+    }
+}

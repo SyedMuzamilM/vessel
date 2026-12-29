@@ -1,6 +1,6 @@
 namespace vessel.ui
 
-test "Vessel Desktop loads local store, handles container start/stop, VM config, and draws headlessly" {
+test "Vessel Desktop loads store, filters stacks, toggles services, and switches inspector tabs" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/ui-proj")?
         std.sys.write_text("/ui-proj/app.js", "console.log('hi')")?
@@ -18,19 +18,45 @@ stage runtime {
         let mgr = vessel.runtime.ContainerManager.init("/ui-store")?
         let _ = mgr.create(store, "web-1", "ui-img:v1", [], vessel.oci.ResourceLimits {}, .Container, true)?
 
-        let s = load_app_state("/ui-store", .Overview)
+        let s = load_app_state("/ui-store", .Containers)
+        assert !s.using_preview
         assert s.images.len() == 1
         assert s.containers.len() == 1
-        assert s.running_count == 0
+        assert count_running(s) == 0
 
         let cmds = ui.Cmds.new<Msg>()
         handle_msg(mut s, .StartContainer(0), mut cmds)
-        assert s.running_count == 1
+        assert count_running(s) == 1
+        handle_msg(mut s, .SetInspectTab(.Env), mut cmds)
+        assert s.inspect_tab == .Env
+        handle_msg(mut s, .SetFilter(.Running), mut cmds)
+        assert container_matches(s.containers[0], s.filter, "")
         handle_msg(mut s, .StopContainer(0), mut cmds)
-        assert s.running_count == 0
+        assert count_running(s) == 0
+        handle_msg(mut s, .RunQuickContainer, mut cmds)
+        assert s.containers.len() == 2
         handle_msg(mut s, .IncVmCpus, mut cmds)
         assert s.vm_cfg.cpus == 3
         handle_msg(mut s, .SaveVm, mut cmds)
         assert std.sys.Fs.exists("/ui-store/vm/config.json")?
+    }
+}
+
+test "Vessel Desktop preview stack toggle and search filtering work on empty store" {
+    provide { std.sys.MemFs } {
+        let s = load_app_state("/empty-store", .Containers)
+        assert s.using_preview
+        assert s.containers.len() == 8
+        assert count_running(s) == 6
+
+        let cmds = ui.Cmds.new<Msg>()
+        handle_msg(mut s, .ToggleStack("acme-api-stack"), mut cmds)
+        assert count_running(s) == 3
+        handle_msg(mut s, .ToggleStack("acme-api-stack"), mut cmds)
+        assert count_running(s) == 6
+
+        handle_msg(mut s, .SearchChanged("ollama"), mut cmds)
+        assert container_matches(s.containers[3], .All, s.search_query)
+        assert !container_matches(s.containers[0], .All, s.search_query)
     }
 }

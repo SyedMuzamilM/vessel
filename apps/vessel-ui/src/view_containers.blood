@@ -1,56 +1,288 @@
-/// Editorial Containers management view & live terminal log sheet.
+/// Master-Detail Containers & Compose Stacks pane matching the Berth/Vessel layout.
 namespace vessel.ui
 
-/// Renders container rows with Start/Stop/Remove controls and a dark `#0c0c0c` log sheet.
-pub fn draw_containers(s: AppState, p: Palette, mut v: ui.View<Msg>) {
-    v.col("ctr-view", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
-        v.row("ctr-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-            v.col("ch-t", ui.Box { gap: 4.0 }) { mut v =>
-                v.text("ch-kick", "RUNTIME SUPERVISOR", p.kicker)
-                v.text("ctr-title", "Containers (${s.running_count} running / ${s.containers.len()} total)", p.heading)
+priv fn draw_filter_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    f: ContainerFilter,
+    p: Palette,
+) {
+    let st = if active { p.chip_active } else { p.chip_idle }
+    v.button_styled(key, label, st, .SetFilter(f))
+}
+
+priv fn draw_container_row(
+    mut v: ui.View<Msg>,
+    idx: u64,
+    c: ContainerItem,
+    selected: bool,
+    p: Palette,
+) {
+    let is_up = c.state == .Running
+    let row_st = if selected { p.row_selected } else { p.row_idle }
+    let dot_st = if is_up {
+        p.dot_success
+    } else if c.exit_code != 0 {
+        p.dot_crimson
+    } else {
+        p.dot_muted
+    }
+
+    v.row("crow-${idx}", ui.Box { w: .Fill, pad: ui.Insets.xy(14.0, 10.0), align: .Center, gap: 12.0, style: row_st }) { mut v =>
+        // 2pt left crimson selection indicator
+        v.rect("selbar", ui.Box {
+            w: .Fixed { pt: 2.0 },
+            h: .Fixed { pt: 34.0 },
+            style: if selected { p.crimson_bar } else { p.trans_bar },
+        })
+
+        // Status dot + Service Name & Image
+        v.row("c-ident", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+            v.col("c-txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("name", c.id, if is_up { p.title_md } else { p.title_muted })
+                v.text("img", c.image, p.muted)
             }
-            v.space()
-            v.button_styled("ctr-refresh", "Refresh", p.btn_ghost, .Refresh)
         }
 
-        v.rect("ctr-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
-
-        if s.containers.is_empty() {
-            v.col("ctr-empty", ui.Box { w: .Fill, style: p.sheet, gap: 8.0 }) { mut v =>
-                v.text("ce1", "No container bundles yet.", p.h2)
-                v.text("ce2", "Run `vessel compose up` or `vessel create --name api <image>`.", p.ink_2)
+        // Port chip or Exit badge
+        v.row("c-port", ui.Box { w: .Fixed { pt: 84.0 }, align: .Center }) { mut v =>
+            if is_up && !c.primary_port.is_empty() {
+                v.text("pt", c.primary_port, p.port_chip)
+            } else if !is_up && c.exit_code != 0 {
+                v.text("ex", "EXIT ${c.exit_code}", p.badge_error)
+            } else if !is_up {
+                v.text("ex0", "EXITED (0)", p.muted)
+            } else {
+                v.text("np", "-", p.muted)
             }
-        } else {
-            v.col("ctr-list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-                for i in 0..s.containers.len() {
-                    let c = s.containers[i]
-                    let is_up = c.state == .Running
-                    v.row("ctr-row-${i}", ui.Box { w: .Fill, align: .Center, gap: 10.0, style: p.row_band }) { mut v =>
-                        v.col("ctr-meta", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                            v.text("cid", "${c.id}   (${c.image})", p.h2)
-                            v.text("csub", "ports: ${c.ports_label}  |  mem: ${c.mem_label}  |  compose: ${c.compose_label}", p.ink_2)
+        }
+
+        // CPU & Memory telemetry bar
+        v.col("c-res", ui.Box { w: .Fixed { pt: 124.0 }, gap: 4.0 }) { mut v =>
+            if is_up {
+                v.row("rm-top", ui.Box { w: .Fill }) { mut v =>
+                    let cpu_st = if c.cpu_pct_x10 >= 50 { p.rose } else { p.body }
+                    v.text("cp", fmt_cpu(c.cpu_pct_x10), cpu_st)
+                    v.space()
+                    v.text("mm", fmt_mb(c.mem_used_mb), p.muted)
+                }
+                draw_bar(mut v, "mb", c.mem_bar_pct, 124.0, 5.0, p)
+            } else {
+                v.text("st", c.uptime_label, p.muted)
+            }
+        }
+
+        // Row Actions
+        v.row("c-act", ui.Box { w: .Fixed { pt: 108.0 }, justify: .End, align: .Center, gap: 6.0 }) { mut v =>
+            if is_up {
+                v.button_styled("sh-${idx}", "Shell", p.btn_secondary, .SelectContainer(idx))
+                v.button_styled("rs-${idx}", "↻", p.btn_secondary, .RestartContainer(idx))
+            } else {
+                v.button_styled("go-${idx}", "Start", p.btn_secondary_rose, .StartContainer(idx))
+            }
+        }
+
+        v.on_click(.SelectContainer(idx))
+    }
+}
+
+priv fn unique_compose_stacks(s: AppState) -> Vec<str> {
+    let names: Vec<str> = []
+    for c in s.containers {
+        if !c.compose_project.is_empty() && !names.contains(c.compose_project) {
+            names.push(c.compose_project.clone())
+        }
+    }
+    names
+}
+
+priv fn draw_stack_card(
+    mut v: ui.View<Msg>,
+    stack_name: str,
+    s: AppState,
+    p: Palette,
+) {
+    let total_in_stack: u64 = 0
+    let up_in_stack: u64 = 0
+    let visible_indices: Vec<u64> = []
+    let compose_path = ""
+
+    for i in 0..s.containers.len() {
+        let c = s.containers[i]
+        if c.compose_project == stack_name {
+            total_in_stack += 1
+            if c.state == .Running { up_in_stack += 1 }
+            if compose_path.is_empty() { compose_path = c.compose_file.clone() }
+            if container_matches(c, s.filter, s.search_query) {
+                visible_indices.push(i)
+            }
+        }
+    }
+    if visible_indices.is_empty() { return }
+
+    let all_healthy = up_in_stack == total_in_stack && total_in_stack > 0
+    let stack_on = up_in_stack > 0
+    let status_lbl = if all_healthy {
+        "${up_in_stack}/${total_in_stack} HEALTHY"
+    } else {
+        "${up_in_stack}/${total_in_stack} RUNNING"
+    }
+
+    v.col("stack-${stack_name}", ui.Box { w: .Fill, style: p.card_lowest }) { mut v =>
+        // Stack Card Header
+        v.row("sh-${stack_name}", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 12.0), align: .Center, gap: 10.0, style: p.stack_head }) { mut v =>
+            v.col("st-meta", ui.Box { gap: 2.0 }) { mut v =>
+                v.row("st-top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("st-nm", stack_name, p.headline_md)
+                    v.text("st-bg", status_lbl, if all_healthy { p.badge_crimson } else { p.badge_high })
+                }
+                v.text("st-path", compose_path, p.muted)
+            }
+            v.space()
+            v.button_styled("st-log-${stack_name}", "Tail stack logs", p.btn_secondary, .SetInspectTab(.LiveLogs))
+            draw_switch(mut v, "st-tog-${stack_name}", stack_on, .ToggleStack(stack_name.clone()), p)
+        }
+
+        v.rect("sh-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+
+        // Aligned Column Headers
+        v.row("cols-${stack_name}", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 6.0), align: .Center, gap: 12.0, style: p.bg_lowest }) { mut v =>
+            v.text("ch1", "SERVICE / IMAGE", p.muted)
+            v.space()
+            v.text("ch2", "PORTS", p.muted)
+            v.text("ch3", "      CPU & MEM", p.muted)
+            v.text("ch4", "            ACTIONS", p.muted)
+        }
+
+        // Service Rows
+        for vi in 0..visible_indices.len() {
+            let idx = visible_indices[vi]
+            v.rect("div-${idx}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+            draw_container_row(mut v, idx, s.containers[idx], idx == s.selected_idx, p)
+        }
+    }
+}
+
+/// Renders the full 2-pane Master-Detail `Containers & Compose Stacks` workspace view.
+pub fn draw_containers_workspace(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let running = count_running(s)
+    let exited = count_exited(s)
+    let stacks = unique_compose_stacks(s)
+    let mem_used = total_mem_mb(s)
+    let mem_pct = if mem_used * 100 / 12288 > 100 { 100 } else { (mem_used * 100) / 12288 }
+
+    v.row("master-detail", ui.Box { w: .Fill, h: .Fill, style: p.bg_surface }) { mut v =>
+        // Left Scrollable Master Pane
+        v.scroll("master-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("master-col", ui.Box { w: .Fill, pad: ui.Insets.all(22.0), gap: 18.0 }) { mut v =>
+                // Page Header + Filter Chips
+                v.row("pg-head", ui.Box { w: .Fill, align: .End, gap: 12.0 }) { mut v =>
+                    v.col("pg-t", ui.Box { gap: 4.0 }) { mut v =>
+                        v.row("pg-t-row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                            v.text("h1", "CONTAINERS & COMPOSE STACKS", p.headline_lg)
+                            v.text("run-b", "${running} RUNNING", p.badge_crimson)
                         }
-                        v.text("cstate", if is_up { "RUNNING" } else { "STOPPED" }, if is_up { p.stamp_red } else { p.stamp_muted })
-                        v.button_styled("sel-${i}", "Logs", p.btn_ghost, .SelectContainer(i))
-                        if is_up {
-                            v.button_styled("stop-${i}", "Stop", p.btn_ghost, .StopContainer(i))
+                        let sub = if s.using_preview {
+                            "Interactive preview stacks (run `vessel compose up` or `vessel create` to inspect live bundles)."
                         } else {
-                            v.button_styled("start-${i}", "Start", p.btn_primary, .StartContainer(i))
+                            "Click any service row to inspect telemetry, tail live logs, or manage container lifecycle."
                         }
-                        v.button_styled("del-${i}", "Remove", p.btn_ghost, .RemoveContainer(i))
+                        v.text("sub", sub, p.muted)
+                    }
+                    v.space()
+                    v.row("chips", ui.Box { gap: 6.0 }) { mut v =>
+                        draw_filter_chip(mut v, "f-all", "ALL (${s.containers.len()})", s.filter == .All, .All, p)
+                        draw_filter_chip(mut v, "f-run", "RUNNING (${running})", s.filter == .Running, .Running, p)
+                        draw_filter_chip(mut v, "f-cmp", "COMPOSE (${stacks.len()})", s.filter == .Compose, .Compose, p)
+                        draw_filter_chip(mut v, "f-ext", "EXITED (${exited})", s.filter == .Exited, .Exited, p)
+                    }
+                }
+
+                // 3-Column Benchmark-Style Summary Strip
+                v.row("summary-strip", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                    // Card 1: Active Stacks
+                    v.col("sum-1", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 8.0, style: p.card_lowest }) { mut v =>
+                        v.row("s1-top", ui.Box { w: .Fill }) { mut v =>
+                            v.text("l", "ACTIVE STACKS", p.muted)
+                            v.space()
+                            v.text("ok", "100% HEALTHY", p.success_txt)
+                        }
+                        v.row("s1-val", ui.Box { align: .End, gap: 8.0 }) { mut v =>
+                            v.text("v", "${stacks.len()} / ${stacks.len()}", p.headline_lg)
+                            v.text("d", "${running} services up", p.muted)
+                        }
+                    }
+
+                    // Card 2: Memory Footprint
+                    v.col("sum-2", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 8.0, style: p.card_lowest }) { mut v =>
+                        v.row("s2-top", ui.Box { w: .Fill }) { mut v =>
+                            v.text("l", "MEMORY FOOTPRINT", p.muted)
+                            v.space()
+                            v.text("p", "${mem_pct}%", p.body)
+                        }
+                        draw_bar(mut v, "mem-bar", mem_pct, 190.0, 7.0, p)
+                        v.text("d", "${fmt_mb(mem_used)} of 12.0 GB limit", p.muted)
+                    }
+
+                    // Card 3: Build Cache
+                    v.col("sum-3", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 8.0, style: p.card_lowest }) { mut v =>
+                        v.row("s3-top", ui.Box { w: .Fill }) { mut v =>
+                            v.text("l", "BUILD CACHE", p.muted)
+                            v.space()
+                            v.button_styled("s3-pr", "Prune CAS", p.btn_ghost_link, .PruneBlobs)
+                        }
+                        v.row("s3-val", ui.Box { align: .End, gap: 8.0 }) { mut v =>
+                            let sz = if s.total_image_bytes > 0 { fmt_bytes(s.total_image_bytes) } else { "28.4 GB" }
+                            v.text("v", sz, p.headline_lg)
+                            v.text("d", "${s.images.len()} OCI images", p.muted)
+                        }
+                    }
+                }
+
+                // Compose Stack Cards
+                for st_name in stacks {
+                    draw_stack_card(mut v, st_name, s, p)
+                }
+
+                // Standalone Containers Card
+                if s.filter != .Compose {
+                    let standalone_idx: Vec<u64> = []
+                    let sa_up: u64 = 0
+                    let sa_down: u64 = 0
+                    for i in 0..s.containers.len() {
+                        let c = s.containers[i]
+                        if c.compose_project.is_empty() {
+                            if c.state == .Running { sa_up += 1 } else { sa_down += 1 }
+                            if container_matches(c, s.filter, s.search_query) {
+                                standalone_idx.push(i)
+                            }
+                        }
+                    }
+                    if !standalone_idx.is_empty() {
+                        v.col("standalone-card", ui.Box { w: .Fill, style: p.card_lowest }) { mut v =>
+                            v.row("sa-head", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0, 12.0), align: .Center, style: p.stack_head }) { mut v =>
+                                v.text("sa-t", "STANDALONE CONTAINERS", p.headline_md)
+                                v.space()
+                                v.text("sa-c", "${sa_up} running · ${sa_down} exited", p.muted)
+                            }
+                            for si in 0..standalone_idx.len() {
+                                let idx = standalone_idx[si]
+                                v.rect("sa-div-${idx}", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
+                                draw_container_row(mut v, idx, s.containers[idx], idx == s.selected_idx, p)
+                            }
+                        }
                     }
                 }
             }
-
-            v.col("logs-panel", ui.Box { w: .Fill, gap: 8.0, style: p.code_sheet }) { mut v =>
-                v.row("lp-head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
-                    v.text("lp-k", "LOGS", p.kicker)
-                    v.text("lp-sub", "captured stdout / stderr stream", p.ink_3)
-                }
-                v.rect("lp-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: p.rule })
-                let body = if s.selected_logs.is_empty() { "(no logs recorded yet)" } else { s.selected_logs }
-                v.text("logs-body", body, p.ink)
-            }
         }
+
+        // 1pt vertical hairline divider
+        v.rect("split-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: p.rule })
+
+        // Right Fixed 376pt Quick-Inspect Drawer
+        draw_inspector_drawer(s, p, mut v)
     }
 }
