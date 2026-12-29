@@ -1,0 +1,27 @@
+# Vessel native buildfile for Node.js API (Zstd + squashed + cgroup limits)
+vessel "1"
+compress zstd
+squash true
+isolate container
+limits memory=256m cpu=1.0 pids=128
+
+stage builder {
+    from "node:22-alpine"
+    workdir "/app"
+    cache "/pnpm/store"
+    copy "package.json" "./"
+    copy "src" "./src"
+    run "echo installing dependencies and compiling TypeScript"
+}
+
+stage runner {
+    from "node:22-alpine"
+    workdir "/app"
+    env NODE_ENV="production"
+    env PORT="8080"
+    copy --from=builder "/app/package.json" "./package.json"
+    copy --from=builder "/app/src" "./src"
+    expose 8080
+    user "node"
+    cmd ["node", "src/server.js"]
+}

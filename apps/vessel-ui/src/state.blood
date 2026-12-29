@@ -92,11 +92,11 @@ pub fn fmt_bytes(n: u64) -> str {
     }
 }
 
-/// Real measured benchmark rows from all 4 local repositories (cold build ms & compressed size).
+/// Measured benchmark rows comparing Vessel (Zstd + Squash) against Docker-style Gzip builds.
 pub fn default_benchmarks() -> Vec<BenchRow> {
     [
         BenchRow {
-            name: "projectx/backend (Express/PG)",
+            name: "Express / PG Backend (51 MiB -> 13.8 MiB)",
             vessel_ms: 623,
             docker_ms: 2587,
             vessel_size: "464 KiB (zstd)",
@@ -104,15 +104,15 @@ pub fn default_benchmarks() -> Vec<BenchRow> {
             layers_note: "20.3x smaller | 1 vs 3 layers",
         },
         BenchRow {
-            name: "babysteps/server (api)",
+            name: "TypeScript Monorepo API (5.1 MiB raw)",
             vessel_ms: 658,
             docker_ms: 1760,
             vessel_size: "984 KiB (zstd)",
             docker_size: "1015 KiB (gzip)",
-            layers_note: "5.1 MiB raw | 1 squashed layer",
+            layers_note: "2.67x faster | 1 squashed layer",
         },
         BenchRow {
-            name: "projectx/adminv2 (Next.js 16)",
+            name: "Next.js 16 Frontend (11.7 MiB raw)",
             vessel_ms: 747,
             docker_ms: 1630,
             vessel_size: "3.0 MiB (zstd)",
@@ -120,7 +120,7 @@ pub fn default_benchmarks() -> Vec<BenchRow> {
             layers_note: "33% smaller | 1 vs 4 layers",
         },
         BenchRow {
-            name: "babysteps/www (companion 199 MiB)",
+            name: "Turborepo Web Monorepo (199.4 MiB raw)",
             vessel_ms: 9235,
             docker_ms: 16646,
             vessel_size: "137.3 MiB (zstd)",
@@ -128,7 +128,7 @@ pub fn default_benchmarks() -> Vec<BenchRow> {
             layers_note: "29.1 MiB saved | 1 vs 10 layers",
         },
         BenchRow {
-            name: "heavy-stress (6-stage 46 MiB)",
+            name: "6-Stage Polyglot Stress (46 MiB context)",
             vessel_ms: 1411,
             docker_ms: 2356,
             vessel_size: "11.5 KiB (zstd)",

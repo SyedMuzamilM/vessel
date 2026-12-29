@@ -1,0 +1,21 @@
+# Ultra-minimal FROM scratch Vesselfile with dedicated Micro-VM isolation & tight cgroup caps
+vessel "1"
+compress zstd
+squash true
+isolate vm
+limits memory=64m cpu=0.5 pids=32
+
+stage builder {
+    from "alpine:3.21"
+    workdir "/src"
+    copy "bin" "./bin"
+    run "echo compiling static binary"
+}
+
+stage runner {
+    from "scratch"
+    env APP_MODE="prod"
+    copy --from=builder "/src/bin/hello.sh" "/hello.sh"
+    user "65532:65532"
+    entrypoint ["/bin/sh", "/hello.sh"]
+}

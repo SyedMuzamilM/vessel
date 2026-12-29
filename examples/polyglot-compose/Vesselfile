@@ -1,0 +1,34 @@
+# Multi-stage Vesselfile with automatic DAG dead-stage pruning, Zstd, squashing, and cgroup limits
+vessel "1"
+compress zstd
+squash true
+isolate container
+limits memory=256m cpu=1.0 pids=128
+
+stage base {
+    from "alpine:3.21"
+    workdir "/workspace"
+}
+
+# Unreachable from `runner` — Vessel prunes this stage automatically before reading disk!
+stage docs {
+    from "base"
+    copy "docs" "./docs"
+    run "echo building static documentation site"
+}
+
+stage app-build {
+    from "base"
+    copy "src" "./src"
+    run "echo preparing runtime scripts"
+}
+
+stage runner {
+    from "alpine:3.21"
+    workdir "/app"
+    env PORT="8080"
+    copy --from=app-build "/workspace/src" "./src"
+    expose 8080
+    user "65532:65532"
+    cmd ["/bin/sh", "/app/src/app.sh"]
+}
