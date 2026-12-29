@@ -1,0 +1,67 @@
+/// OCI Distribution v2 `WWW-Authenticate: Bearer` challenge parser & token exchange helper.
+namespace vessel.registry
+
+/// Parsed fields of an HTTP `WWW-Authenticate: Bearer realm="...",service="...",scope="..."` header.
+@derive(Eq, Show)
+pub struct BearerChallenge {
+    pub realm: str,
+    pub service: str = "",
+    pub scope: str = "",
+}
+
+/// JSON payload returned by OCI token auth servers (Docker Hub, GHCR, Quay, etc.).
+@derive(std.Json, Eq, Show)
+pub struct TokenResponse {
+    pub token: str = "",
+    pub access_token: str = "",
+}
+
+/// Extracts the effective JWT/opaque bearer token from a registry auth response.
+pub fn TokenResponse.effective_token(r: TokenResponse) -> Option<str> {
+    if !r.token.is_empty() {
+        .Some(r.token.clone())
+    } else if !r.access_token.is_empty() {
+        .Some(r.access_token.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn extract_quoted_param(src: str, key: str) -> str {
+    let needle = "${key}=\""
+    let .Some(start) = (try src.find(needle)).ok() else { return "" }
+    let val_start = start + needle.len()
+    let tail = src[val_start..src.len()]
+    let .Some(end_q) = (try tail.find("\"")).ok() else { return "" }
+    tail[0..end_q].clone()
+}
+
+/// Parses a `WWW-Authenticate` header if it specifies a `Bearer` challenge with a `realm`.
+pub fn parse_www_authenticate(header: str) -> Option<BearerChallenge> {
+    let t = header.trim()
+    if !t.starts_with("Bearer ") && !t.starts_with("bearer ") {
+        return .None
+    }
+    let body = t[7..t.len()].clone()
+    let realm = extract_quoted_param(body, "realm")
+    if realm.is_empty() {
+        return .None
+    }
+    let service = extract_quoted_param(body, "service")
+    let scope = extract_quoted_param(body, "scope")
+    .Some(BearerChallenge { realm: realm, service: service, scope: scope })
+}
+
+/// Builds the full token request URL with query parameters.
+pub fn BearerChallenge.token_url(c: BearerChallenge) -> str {
+    let url = c.realm.clone()
+    let sep = if url.contains("?") { "&" } else { "?" }
+    if !c.service.is_empty() {
+        url.push("${sep}service=${c.service}")
+        sep = "&"
+    }
+    if !c.scope.is_empty() {
+        url.push("${sep}scope=${c.scope}")
+    }
+    url
+}

@@ -1,0 +1,146 @@
+/// OCI image reference parser (`alpine`, `myorg/app:v2`, `ghcr.io/org/app:tag@sha256:...`).
+namespace vessel.registry
+
+pub const DEFAULT_REGISTRY: str = "registry-1.docker.io"
+
+/// Errors produced by Vessel's OCI Distribution v2 client.
+@derive(Eq, Show)
+pub enum RegistryError {
+    InvalidRef(str),
+    Http { status: u16, message: str },
+    AuthFailed(str),
+    PlatformNotFound(str),
+    Malformed(str),
+    Store(vessel.store.StoreError),
+}
+
+/// Normalized OCI image reference.
+@derive(Eq, Show)
+pub struct ImageRef {
+    pub registry: str,
+    pub repository: str,
+    pub tag: str,
+    pub digest: Option<str> = .None,
+}
+
+priv fn looks_like_registry(segment: str) -> bool {
+    segment == "localhost" || segment.contains(".") || segment.contains(":")
+}
+
+/// Parses a Docker/OCI image reference into canonical `(registry, repository, tag, digest)`.
+pub fn ImageRef.parse(raw: str) -> ImageRef fails { RegistryError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail RegistryError.InvalidRef("empty image reference")
+    }
+
+    // Split optional @sha256:... digest suffix first.
+    let name_and_tag = trimmed.clone()
+    let digest_opt: Option<str> = .None
+    if (try trimmed.find("@")).ok() is .Some(at_idx) {
+        let d_raw = trimmed[at_idx + 1..trimmed.len()].clone()
+        let parsed = vessel.oci.Digest.parse(d_raw) catch {
+            std.Malformed { .. } => fail RegistryError.InvalidRef("invalid digest in reference: $d_raw"),
+        }
+        digest_opt = .Some(parsed.to_string())
+        name_and_tag = trimmed[0..at_idx].clone()
+    }
+
+    // Split optional :tag (must appear after the last '/', so registry:port is preserved).
+    let last_slash: Option<u64> = .None
+    let last_colon: Option<u64> = .None
+    for i in 0..name_and_tag.len() {
+        let b = name_and_tag.byte(i)
+        if b == '/' { last_slash = .Some(i) }
+        if b == ':' { last_colon = .Some(i) }
+    }
+
+    let name_part = name_and_tag.clone()
+    let tag = "latest"
+    if last_colon is .Some(ci) {
+        let after_slash = match last_slash {
+            .Some(si) => ci > si,
+            .None => true,
+        }
+        if after_slash {
+            name_part = name_and_tag[0..ci].clone()
+            tag = name_and_tag[ci + 1..name_and_tag.len()].clone()
+            if tag.is_empty() {
+                fail RegistryError.InvalidRef("empty tag in reference: $raw")
+            }
+        }
+    }
+
+    if name_part.is_empty() {
+        fail RegistryError.InvalidRef("missing repository name in reference: $raw")
+    }
+
+    let registry = DEFAULT_REGISTRY
+    let repo = name_part.clone()
+    if (try name_part.find("/")).ok() is .Some(first_slash) {
+        let first = name_part[0..first_slash]
+        let rest = name_part[first_slash + 1..name_part.len()]
+        if rest.is_empty() {
+            fail RegistryError.InvalidRef("missing repository after registry: $raw")
+        }
+        if looks_like_registry(first) {
+            registry = if first == "docker.io" || first == "index.docker.io" {
+                DEFAULT_REGISTRY
+            } else {
+                first.clone()
+            }
+            repo = rest.clone()
+        }
+    } else {
+        // Bare official image like "alpine" -> "library/alpine" on Docker Hub.
+        repo = "library/${name_part}"
+    }
+
+    // Also expand "docker.io/alpine" -> "library/alpine"
+    if registry == DEFAULT_REGISTRY && (try repo.find("/")).is_err() {
+        repo = "library/${repo}"
+    }
+
+    ImageRef {
+        registry: registry,
+        repository: repo,
+        tag: tag,
+        digest: digest_opt,
+    }
+}
+
+/// Returns the canonical human-readable reference string.
+pub fn ImageRef.canonical(r: ImageRef) -> str {
+    match r.digest {
+        .Some(d) => "${r.registry}/${r.repository}@${d}",
+        .None => "${r.registry}/${r.repository}:${r.tag}",
+    }
+}
+
+/// Returns the scheme (`http` for localhost, `https` otherwise).
+pub fn ImageRef.scheme(r: ImageRef) -> str {
+    if r.registry.starts_with("localhost") || r.registry.starts_with("127.0.0.1") {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+/// Returns the OCI Distribution v2 manifest endpoint URL for `r`.
+pub fn ImageRef.manifest_url(r: ImageRef) -> str {
+    let ref_target = match r.digest {
+        .Some(d) => d,
+        .None => r.tag.clone(),
+    }
+    "${r.scheme()}://${r.registry}/v2/${r.repository}/manifests/${ref_target}"
+}
+
+/// Returns the OCI Distribution v2 manifest URL for a specific digest (used after index resolution).
+pub fn ImageRef.manifest_digest_url(r: ImageRef, digest: str) -> str {
+    "${r.scheme()}://${r.registry}/v2/${r.repository}/manifests/${digest}"
+}
+
+/// Returns the OCI Distribution v2 blob endpoint URL for `digest`.
+pub fn ImageRef.blob_url(r: ImageRef, digest: str) -> str {
+    "${r.scheme()}://${r.registry}/v2/${r.repository}/blobs/${digest}"
+}

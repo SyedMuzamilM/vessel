@@ -1,0 +1,183 @@
+namespace vessel.registry
+
+test "image reference parser normalizes Docker Hub, GHCR, localhost, and digests" {
+    let r1 = ImageRef.parse("alpine")?
+    assert r1.registry == "registry-1.docker.io"
+    assert r1.repository == "library/alpine"
+    assert r1.tag == "latest"
+    assert r1.manifest_url() == "https://registry-1.docker.io/v2/library/alpine/manifests/latest"
+
+    let r2 = ImageRef.parse("myorg/api:v2.1")?
+    assert r2.registry == "registry-1.docker.io"
+    assert r2.repository == "myorg/api"
+    assert r2.tag == "v2.1"
+
+    let r3 = ImageRef.parse("ghcr.io/anomalyco/blood:0.0.19")?
+    assert r3.registry == "ghcr.io"
+    assert r3.repository == "anomalyco/blood"
+    assert r3.tag == "0.0.19"
+
+    let r4 = ImageRef.parse("localhost:5000/dev/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    assert r4.registry == "localhost:5000"
+    assert r4.scheme() == "http"
+    assert r4.repository == "dev/app"
+    assert r4.digest == .Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}
+
+test "WWW-Authenticate Bearer challenge parser builds token exchange URL" {
+    let hdr = r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/alpine:pull""#
+    let .Some(ch) = parse_www_authenticate(hdr) else {
+        assert false
+        return
+    }
+    assert ch.realm == "https://auth.docker.io/token"
+    assert ch.service == "registry.docker.io"
+    assert ch.scope == "repository:library/alpine:pull"
+    assert ch.token_url() == "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/alpine:pull"
+}
+
+priv struct StubFixture {
+    pub index_json: Vec<u8>,
+    pub arm64_manifest_json: Vec<u8>,
+    pub arm64_manifest_digest: str,
+    pub cfg_bytes: Vec<u8>,
+    pub cfg_digest: str,
+    pub layer_bytes: Vec<u8>,
+    pub layer_digest: str,
+    pub tamper_layer: bool,
+}
+
+priv layer StubRegistry(fx: StubFixture): RegistryHttp {
+    fn get(url: str, headers: Vec<(str, str)>) -> HttpReply fails { RegistryError } {
+        if url.starts_with("https://auth.mock/token") {
+            return HttpReply {
+                status: 200,
+                body: std.bytes.of_str(r#"{"token":"secret-jwt-123"}"#),
+            }
+        }
+        // Require Bearer token on all registry /v2/ endpoints
+        let authed = false
+        let range_hdr = ""
+        for (k, v) in headers {
+            if k == "Authorization" && v == "Bearer secret-jwt-123" {
+                authed = true
+            }
+            if k == "Range" {
+                range_hdr = v.clone()
+            }
+        }
+        if !authed {
+            let h: Map<str, str> = Map.new()
+            h.insert("WWW-Authenticate", r#"Bearer realm="https://auth.mock/token",service="mock",scope="repo:pull""#)
+            return HttpReply { status: 401, headers: h, body: [] }
+        }
+
+        if url.ends_with("/manifests/3.21") {
+            let h: Map<str, str> = Map.new()
+            h.insert("Content-Type", vessel.oci.OCI_IMAGE_INDEX.clone())
+            return HttpReply { status: 200, headers: h, body: fx.index_json.clone() }
+        }
+        if url.ends_with("/manifests/${fx.arm64_manifest_digest}") {
+            let h: Map<str, str> = Map.new()
+            h.insert("Content-Type", vessel.oci.OCI_IMAGE_MANIFEST.clone())
+            return HttpReply { status: 200, headers: h, body: fx.arm64_manifest_json.clone() }
+        }
+        if url.ends_with("/blobs/${fx.cfg_digest}") {
+            return HttpReply { status: 200, body: fx.cfg_bytes.clone() }
+        }
+        if url.ends_with("/blobs/${fx.layer_digest}") {
+            if fx.tamper_layer {
+                return HttpReply { status: 200, body: std.bytes.of_str("CORRUPTED") }
+            }
+            if range_hdr == "bytes=0-3" {
+                return HttpReply { status: 206, body: fx.layer_bytes.slice(0, 4) }
+            }
+            return HttpReply { status: 200, body: fx.layer_bytes.clone() }
+        }
+        HttpReply { status: 404, body: [] }
+    }
+}
+
+priv fn build_fixture(tamper: bool) -> StubFixture {
+    let tar_b = vessel.store.encode_tar([
+        vessel.store.TarEntry.file("etc/alpine-release", 0o644, std.bytes.of_str("3.21.0\n")),
+    ])
+    let zstd_b = vessel.store.compress_layer(tar_b, .Zstd)
+    let layer_d = vessel.oci.Digest.sha256(zstd_b).to_string()
+
+    let cfg = vessel.oci.ImageConfig {
+        architecture: "arm64",
+        os: "linux",
+        config: vessel.oci.ContainerConfig { cmd: ["/bin/sh"] },
+        rootfs: vessel.oci.RootFs { diff_ids: [vessel.oci.Digest.sha256(tar_b).to_string()] },
+    }
+    let cfg_b = std.bytes.of_str(cfg.encode_json())
+    let cfg_d = vessel.oci.Digest.sha256(cfg_b).to_string()
+
+    let manifest = vessel.oci.ImageManifest {
+        config: vessel.oci.Descriptor { media_type: vessel.oci.OCI_IMAGE_CONFIG, digest: cfg_d.clone(), size: cfg_b.len() },
+        layers: [vessel.oci.Descriptor { media_type: vessel.oci.OCI_LAYER_TAR_ZSTD, digest: layer_d.clone(), size: zstd_b.len() }],
+    }
+    let m_b = std.bytes.of_str(manifest.encode_json())
+    let m_d = vessel.oci.Digest.sha256(m_b).to_string()
+
+    let index = vessel.oci.ImageIndex {
+        manifests: [
+            vessel.oci.Descriptor {
+                media_type: vessel.oci.OCI_IMAGE_MANIFEST,
+                digest: m_d.clone(),
+                size: m_b.len(),
+                platform: .Some(vessel.oci.Platform { architecture: "arm64", os: "linux", variant: "" }),
+            },
+        ],
+    }
+    StubFixture {
+        index_json: std.bytes.of_str(index.encode_json()),
+        arm64_manifest_json: m_b,
+        arm64_manifest_digest: m_d,
+        cfg_bytes: cfg_b,
+        cfg_digest: cfg_d,
+        layer_bytes: zstd_b,
+        layer_digest: layer_d,
+        tamper_layer: tamper,
+    }
+}
+
+test "multi-arch authenticated pull verifies digests, caches layers, and unpacks rootfs" {
+    let fx = build_fixture(false)
+    let layer_digest = fx.layer_digest.clone()
+    let layer_prefix = fx.layer_bytes.slice(0, 4)
+
+    provide { std.sys.MemFs, StubRegistry(fx) } {
+        let store = vessel.store.Store.init("/reg-store")?
+        let r1 = pull_image(store, "alpine:3.21", PullOptions { os: "linux", arch: "arm64" })?
+        assert r1.layers_downloaded == 1
+        assert r1.layers_cached == 0
+        assert r1.bytes_downloaded > 0
+
+        // Pulling again must hit local CAS cache with 0 bytes downloaded!
+        let r2 = pull_image(store, "alpine:3.21", PullOptions { os: "linux", arch: "arm64" })?
+        assert r2.layers_downloaded == 0
+        assert r2.layers_cached == 1
+        assert r2.bytes_downloaded == 0
+
+        // Unpack pulled image and verify file contents
+        let _ = store.unpack_image("alpine:3.21", "/pulled-rootfs")?
+        assert std.sys.Fs.read_text("/pulled-rootfs/etc/alpine-release")? == "3.21.0\n"
+
+        // Lazy HTTP Range fetch for seekable chunks
+        let img_ref = ImageRef.parse("alpine:3.21")?
+        let tok: Option<str> = .None
+        let chunk = fetch_blob_range(img_ref, layer_digest, 0, 4, mut tok)?
+        assert chunk == layer_prefix
+    }
+}
+
+test "registry pull rejects tampered layer blobs on SHA-256 mismatch" {
+    let fx = build_fixture(true)
+    provide { std.sys.MemFs, StubRegistry(fx) } {
+        let store = vessel.store.Store.init("/tamper-store")?
+        let res = try pull_image(store, "alpine:3.21", PullOptions { os: "linux", arch: "arm64" })
+        assert res.is_err()
+    }
+}

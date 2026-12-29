@@ -1,0 +1,224 @@
+/// OCI Distribution v2 pull engine with pluggable `RegistryHttp` transport, Bearer auth, and Range fetch.
+namespace vessel.registry
+
+/// HTTP response returned by a `RegistryHttp` transport layer.
+@derive(Eq, Show)
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: Map<str, str> = Map.new(),
+    pub body: Vec<u8> = [],
+}
+
+/// Effectful HTTP transport abstraction so pulls are 100% testable with in-memory stubs.
+pub service RegistryHttp {
+    fn get(url: str, headers: Vec<(str, str)>) -> HttpReply fails { RegistryError };
+}
+
+/// Target platform selection for multi-architecture image pulls.
+@derive(Eq, Show)
+pub struct PullOptions {
+    pub os: str = "linux",
+    pub arch: str = "arm64",
+    pub variant: str = "",
+}
+
+/// Summary returned after pulling an OCI image into the local CAS store.
+@derive(Eq, Show)
+pub struct PullReport {
+    pub reference: str,
+    pub manifest_digest: str,
+    pub layers_downloaded: u64,
+    pub layers_cached: u64,
+    pub bytes_downloaded: u64,
+}
+
+priv fn accept_manifest_header() -> str {
+    "${vessel.oci.OCI_IMAGE_INDEX}, ${vessel.oci.OCI_IMAGE_MANIFEST}, ${vessel.oci.DOCKER_MANIFEST_LIST}, ${vessel.oci.DOCKER_MANIFEST_V2}"
+}
+
+priv fn header_lookup_ci(headers: Map<str, str>, want_lower: str) -> Option<str> {
+    if headers.lookup(want_lower) is .Some(v) {
+        return .Some(v)
+    }
+    for k in headers.keys_view() {
+        if ascii_lower(k) == want_lower {
+            return headers.lookup(k)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn authorized_get(
+    url: str,
+    extra_headers: Vec<(str, str)>,
+    mut token: Option<str>,
+) -> HttpReply needs { RegistryHttp } fails { RegistryError } {
+    let hdrs = extra_headers.clone()
+    if token is .Some(tok) {
+        hdrs.push(("Authorization", "Bearer $tok"))
+    }
+    let reply = RegistryHttp.get(url, hdrs)?
+    if reply.status != 401 {
+        return reply
+    }
+
+    let .Some(www) = header_lookup_ci(reply.headers, "www-authenticate") else {
+        fail RegistryError.AuthFailed("401 Unauthorized without WWW-Authenticate header")
+    }
+    let .Some(challenge) = parse_www_authenticate(www) else {
+        fail RegistryError.AuthFailed("unsupported WWW-Authenticate challenge: $www")
+    }
+    let tok_reply = RegistryHttp.get(challenge.token_url(), [])?
+    if tok_reply.status < 200 || tok_reply.status >= 300 {
+        fail RegistryError.AuthFailed("token endpoint returned HTTP ${tok_reply.status}")
+    }
+    let tok_text = std.text.from_utf8(tok_reply.body) catch {
+        std.Malformed { .. } => fail RegistryError.AuthFailed("token response is not UTF-8"),
+    }
+    let parsed_tok = std.json.decode<TokenResponse>(tok_text) catch {
+        std.json.Bad { .. } => fail RegistryError.AuthFailed("token response is invalid JSON"),
+    }
+    let .Some(new_tok) = parsed_tok.effective_token() else {
+        fail RegistryError.AuthFailed("token response contained empty token")
+    }
+    token = .Some(new_tok.clone())
+
+    let retry_hdrs = extra_headers.clone()
+    retry_hdrs.push(("Authorization", "Bearer $new_tok"))
+    RegistryHttp.get(url, retry_hdrs)?
+}
+
+priv fn fetch_manifest_bytes(
+    url: str,
+    mut token: Option<str>,
+) -> (str, Vec<u8>) needs { RegistryHttp } fails { RegistryError } {
+    let reply = authorized_get(url, [("Accept", accept_manifest_header())], mut token)?
+    if reply.status < 200 || reply.status >= 300 {
+        fail RegistryError.Http { status: reply.status, message: "failed fetching manifest from $url" }
+    }
+    let ct = match header_lookup_ci(reply.headers, "content-type") {
+        .Some(v) => v,
+        .None => "",
+    }
+    (ct, reply.body)
+}
+
+/// Pulls an OCI image (`raw_ref`) into `store`, resolving multi-arch indexes, Bearer auth, and CAS dedup.
+pub fn pull_image(
+    store: vessel.store.Store,
+    raw_ref: str,
+    opts: PullOptions,
+) -> PullReport needs { std.sys.Fs, RegistryHttp } fails { RegistryError } {
+    let img_ref = ImageRef.parse(raw_ref)?
+    let token: Option<str> = .None
+
+    let (ct, body) = fetch_manifest_bytes(img_ref.manifest_url(), mut token)?
+    let body_text = std.text.from_utf8(body) catch {
+        std.Malformed { .. } => fail RegistryError.Malformed("manifest body is not UTF-8"),
+    }
+
+    // Resolve Image Index / Docker Manifest List down to the requested platform manifest.
+    let manifest_text = body_text.clone()
+    if vessel.oci.is_index_media_type(ct) || body_text.contains("\"manifests\"") {
+        let index = vessel.oci.ImageIndex.decode_json(body_text) catch {
+            std.json.Bad { .. } => fail RegistryError.Malformed("invalid OCI image index JSON"),
+        }
+        let .Some(picked) = index.find_platform(opts.os, opts.arch, opts.variant) else {
+            fail RegistryError.PlatformNotFound("no manifest for ${opts.os}/${opts.arch}")
+        }
+        let (_, m_bytes) = fetch_manifest_bytes(img_ref.manifest_digest_url(picked.digest), mut token)?
+        manifest_text = std.text.from_utf8(m_bytes) catch {
+            std.Malformed { .. } => fail RegistryError.Malformed("platform manifest is not UTF-8"),
+        }
+    }
+
+    let manifest = vessel.oci.ImageManifest.decode_json(manifest_text) catch {
+        std.json.Bad { .. } => fail RegistryError.Malformed("invalid OCI image manifest JSON"),
+    }
+
+    let bytes_downloaded: u64 = 0
+    let layers_downloaded: u64 = 0
+    let layers_cached: u64 = 0
+
+    // Download & verify config blob if not already in CAS.
+    let has_cfg = store.has_blob(manifest.config.digest) catch {
+        e => fail RegistryError.Store(e),
+    }
+    if !has_cfg {
+        let cfg_reply = authorized_get(img_ref.blob_url(manifest.config.digest), [], mut token)?
+        if cfg_reply.status < 200 || cfg_reply.status >= 300 {
+            fail RegistryError.Http { status: cfg_reply.status, message: "failed fetching config blob" }
+        }
+        bytes_downloaded += cfg_reply.body.len()
+        let _ = store.put_blob_verified(manifest.config.digest, cfg_reply.body) catch {
+            e => fail RegistryError.Store(e),
+        }
+    }
+
+    // Download & verify each layer blob (skipping layers already cached locally).
+    for layer in manifest.layers {
+        let has_layer = store.has_blob(layer.digest) catch {
+            e => fail RegistryError.Store(e),
+        }
+        if has_layer {
+            layers_cached += 1
+            continue
+        }
+        let l_reply = authorized_get(img_ref.blob_url(layer.digest), [], mut token)?
+        if l_reply.status < 200 || l_reply.status >= 300 {
+            fail RegistryError.Http { status: l_reply.status, message: "failed fetching layer ${layer.digest}" }
+        }
+        bytes_downloaded += l_reply.body.len()
+        let _ = store.put_blob_verified(layer.digest, l_reply.body) catch {
+            e => fail RegistryError.Store(e),
+        }
+        layers_downloaded += 1
+    }
+
+    let tag_key = raw_ref.trim()
+    let m_desc = store.put_manifest(tag_key, manifest) catch {
+        e => fail RegistryError.Store(e),
+    }
+
+    PullReport {
+        reference: img_ref.canonical(),
+        manifest_digest: m_desc.digest,
+        layers_downloaded: layers_downloaded,
+        layers_cached: layers_cached,
+        bytes_downloaded: bytes_downloaded,
+    }
+}
+
+/// Fetches a byte slice `[offset, offset + len)` of a seekable blob via HTTP `Range` (for lazy `zstd:chunked` pulls).
+pub fn fetch_blob_range(
+    img_ref: ImageRef,
+    digest: str,
+    offset: u64,
+    len: u64,
+    mut token: Option<str>,
+) -> Vec<u8> needs { RegistryHttp } fails { RegistryError } {
+    if len == 0 { return [] }
+    let end = offset + len - 1
+    let reply = authorized_get(
+        img_ref.blob_url(digest),
+        [("Range", "bytes=${offset}-${end}")],
+        mut token,
+    )?
+    if reply.status != 206 && reply.status != 200 {
+        fail RegistryError.Http { status: reply.status, message: "range request failed for $digest" }
+    }
+    reply.body
+}

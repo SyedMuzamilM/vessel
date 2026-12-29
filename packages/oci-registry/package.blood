@@ -1,0 +1,10 @@
+/// OCI Distribution Spec v2 registry client: image ref parser, Bearer auth, multi-arch pull, and Range lazy fetch.
+Package {
+    name: "vessel.registry"
+    src: "src"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "vessel.oci", caps: [] }
+        Dep { name: "vessel.store", caps: [.Fs] }
+    ]
+}

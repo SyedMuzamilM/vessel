@@ -4,5 +4,6 @@ Workspace {
         "packages/oci-spec",
         "packages/oci-store",
         "packages/build-engine",
+        "packages/oci-registry",
     ]
 }
