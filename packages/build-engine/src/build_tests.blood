@@ -1,0 +1,152 @@
+namespace vessel.build
+
+test "Vesselfile parses native compress, squash, isolate, limits, and multi-stage blocks" {
+    let src = """
+# Vessel native buildfile
+vessel "1"
+compress zstd
+squash true
+isolate vm
+limits memory=256m cpu=1.5 pids=128
+
+stage builder {
+    from "blood:0.0.19"
+    workdir "/src"
+    cache "/root/.blood/cache"
+    secret "gh_token"
+    copy "." "."
+    run "blood build app.main -o /out/server"
+}
+
+stage unused_docs {
+    from "alpine:3.21"
+    run "echo unused"
+}
+
+stage runtime {
+    from "scratch"
+    copy --from=builder "/out/server" "/server"
+    env PORT="8080"
+    expose 8080
+    user "65532:65532"
+    entrypoint ["/server"]
+    cmd ["--port", "8080"]
+}
+"""
+    let spec = parse_buildfile("Vesselfile", src)?
+    assert spec.kind == .Vesselfile
+    assert spec.config.compression == .Zstd
+    assert spec.config.squash
+    assert spec.config.isolation == .MicroVm
+    assert spec.config.limits.memory_bytes == 268_435_456
+    assert spec.config.limits.cpu_quota_us == 150_000
+    assert spec.config.limits.pids_max == 128
+    assert spec.stages.len() == 3
+
+    let dag = plan_dag(spec, "")?
+    assert dag.order == ["builder", "runtime"]
+    assert dag.pruned_stages == ["unused_docs"]
+}
+
+test "Dockerfile parses continuations, BuildKit mounts, multi-stage COPY --from, and advisor tips" {
+    let df = """
+FROM ubuntu:24.04 AS build
+ARG APP=vessel
+WORKDIR /app
+COPY . .
+RUN --mount=type=cache,target=/var/cache/apt \\
+    apt-get update && apt-get install -y gcc
+RUN rm -rf /var/lib/apt/lists/*
+
+FROM ubuntu:24.04
+COPY --from=build /app/bin /usr/local/bin/app
+ENV PORT=9000
+EXPOSE 9000
+CMD ["/usr/local/bin/app"]
+"""
+    let spec = parse_buildfile("Dockerfile", df)?
+    assert spec.kind == .Dockerfile
+    assert spec.stages.len() == 2
+    assert spec.stages[0].name == "build"
+
+    let dag = plan_dag(spec, "")?
+    assert dag.order == ["build", "stage-1"]
+
+    let advice = analyze_spec(spec)
+    assert advice.len() >= 3
+}
+
+test "DAG detects circular multi-stage dependencies" {
+    let bad = """
+stage a {
+    from "b"
+}
+stage b {
+    from "a"
+}
+"""
+    let spec = parse_vesselfile(bad)?
+    let res = try plan_dag(spec, "a")
+    assert res.is_err()
+}
+
+test "ignore rules support wildcards, directory prefixes, and negation" {
+    let rules = IgnoreRules.parse("""
+# Ignore build noise
+.git/
+*.log
+!important.log
+target
+""")
+    assert rules.is_ignored(".git/HEAD")
+    assert rules.is_ignored("logs/debug.log")
+    assert !rules.is_ignored("important.log")
+    assert rules.is_ignored("target/debug/app")
+    assert !rules.is_ignored("src/main.blood")
+}
+
+test "end-to-end multi-stage build produces reproducible OCI image with BLAKE3 cache hits and squash" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ctx/src")?
+        std.sys.write_text("/ctx/.vesselignore", "*.tmp\n")?
+        std.sys.write_text("/ctx/src/hello.txt", "hello from vessel!")?
+        std.sys.write_text("/ctx/src/junk.tmp", "should be ignored")?
+
+        let vf = """
+vessel "1"
+compress zstd
+
+stage builder {
+    from "scratch"
+    workdir "/work"
+    copy "src" "/work/out"
+}
+
+stage runtime {
+    from "scratch"
+    copy --from=builder "/work/out" "/app"
+    env MODE="fast"
+    entrypoint ["/app/hello.txt"]
+}
+"""
+        let spec = parse_buildfile("Vesselfile", vf)?
+        let store = vessel.store.Store.init("/store")?
+
+        // Build 1: cold build (cache miss)
+        let r1 = build_image(store, spec, "/ctx", BuildOptions { tag: "hello:v1" })?
+        assert r1.layer_count == 1
+        assert r1.cache_misses == 2
+        assert r1.cache_hits == 0
+
+        // Build 2: identical context -> 100% BLAKE3 cache hit and identical manifest digest!
+        let r2 = build_image(store, spec, "/ctx", BuildOptions { tag: "hello:v1" })?
+        assert r2.cache_hits == 2
+        assert r2.cache_misses == 0
+        assert r2.manifest_digest == r1.manifest_digest
+
+        // Unpack built image and verify .vesselignore excluded junk.tmp and multi-stage COPY landed cleanly
+        let _ = store.unpack_image("hello:v1", "/out-rootfs")?
+        assert std.sys.Fs.read_text("/out-rootfs/app/hello.txt")? == "hello from vessel!"
+        assert !std.sys.Fs.exists("/out-rootfs/app/junk.tmp")?
+    }
+}

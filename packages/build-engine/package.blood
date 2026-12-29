@@ -1,0 +1,10 @@
+/// Dual Vesselfile & Dockerfile parser, .vesselignore/.dockerignore, BuildKit-style DAG, BLAKE3 cache, and OCI builder.
+Package {
+    name: "vessel.build"
+    src: "src"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "vessel.oci", caps: [] }
+        Dep { name: "vessel.store", caps: [.Fs] }
+    ]
+}

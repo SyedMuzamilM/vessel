@@ -1,0 +1,266 @@
+/// Native `Vesselfile` parser: clean declarative blocks + first-class Zstd, squash, cache, secrets & limits.
+namespace vessel.build
+
+priv fn strip_inline_comment(line: str) -> str {
+    let in_q: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_q != 0 {
+            if b == in_q { in_q = 0 }
+        } else if b == '"' || b == '\'' {
+            in_q = b
+        } else if b == '#' {
+            return line[0..i].trim()
+        }
+    }
+    line.trim()
+}
+
+priv fn split_head_tail(line: str) -> (str, str) {
+    let sp: u64 = 0
+    while sp < line.len() && line.byte(sp) != ' ' && line.byte(sp) != '\t' {
+        sp += 1
+    }
+    let head = line[0..sp].clone()
+    let tail = if sp < line.len() { line[sp..line.len()].trim() } else { "" }
+    (head, tail)
+}
+
+priv fn parse_limits_directive(line_no: u64, rest: str, mut limits: vessel.oci.ResourceLimits) fails { BuildError } {
+    let toks = split_tokens(rest)
+    for t in toks {
+        if t == "{" || t == "}" { continue }
+        let clean = if t.ends_with(",") { t[0..t.len() - 1] } else { t }
+        if (try clean.find("=")).ok() is .Some(eq) {
+            let k = clean[0..eq]
+            let v = clean[eq + 1..clean.len()]
+            if k == "memory" {
+                limits.memory_bytes = parse_byte_size(v) catch {
+                    std.Malformed { .. } => fail BuildError.Parse { line: line_no, message: "invalid memory limit: $v" },
+                }
+            } else if k == "cpu" {
+                limits.cpu_quota_us = parse_cpu_quota_us(v) catch {
+                    std.Malformed { .. } => fail BuildError.Parse { line: line_no, message: "invalid cpu limit: $v" },
+                }
+            } else if k == "pids" {
+                limits.pids_max = std.num.parse_u64(v) catch {
+                    std.Malformed { .. } => fail BuildError.Parse { line: line_no, message: "invalid pids limit: $v" },
+                    std.Overflow { .. } => fail BuildError.Parse { line: line_no, message: "pids limit overflow: $v" },
+                }
+            } else {
+                fail BuildError.Parse { line: line_no, message: "unknown limits key: $k" }
+            }
+        }
+    }
+}
+
+priv fn ensure_default_stage(mut spec: BuildSpec) -> u64 {
+    if spec.stages.is_empty() {
+        spec.stages.push(Stage { name: "default", base_image: "scratch" })
+    }
+    spec.stages.len() - 1
+}
+
+/// Parses a native `Vesselfile` into a `BuildSpec`.
+pub fn parse_vesselfile(src: str) -> BuildSpec fails { BuildError } {
+    let spec = BuildSpec {
+        kind: .Vesselfile,
+        config: BuildConfig {
+            compression: .Zstd,
+            squash: false,
+            isolation: .Container,
+            limits: vessel.oci.ResourceLimits {},
+        },
+        stages: [],
+    }
+
+    let in_stage = false
+    let cur_idx: u64 = 0
+    let lines = src.lines()
+    let line_no: u64 = 0
+
+    for raw in lines {
+        line_no += 1
+        let line = strip_inline_comment(raw)
+        if line.is_empty() { continue }
+
+        if line == "}" {
+            if !in_stage {
+                fail BuildError.Parse { line: line_no, message: "unexpected '}'" }
+            }
+            in_stage = false
+            continue
+        }
+
+        let (kw, rest) = split_head_tail(line)
+
+        if kw == "vessel" {
+            // Optional schema header: vessel "1"
+            continue
+        } else if kw == "compress" {
+            let v = unquote(rest)
+            if v == "zstd" {
+                spec.config.compression = .Zstd
+            } else if v == "zstd-chunked" {
+                spec.config.compression = .ZstdChunked
+            } else if v == "gzip" {
+                spec.config.compression = .Gzip
+            } else if v == "none" {
+                spec.config.compression = .None
+            } else {
+                fail BuildError.Parse { line: line_no, message: "unknown compress codec: $v" }
+            }
+            continue
+        } else if kw == "squash" {
+            let v = unquote(rest)
+            if v == "true" {
+                spec.config.squash = true
+            } else if v == "false" {
+                spec.config.squash = false
+            } else {
+                fail BuildError.Parse { line: line_no, message: "squash expects true or false" }
+            }
+            continue
+        } else if kw == "isolate" {
+            let v = unquote(rest)
+            if v == "container" {
+                spec.config.isolation = .Container
+            } else if v == "vm" || v == "microvm" {
+                spec.config.isolation = .MicroVm
+            } else {
+                fail BuildError.Parse { line: line_no, message: "isolate expects container or vm" }
+            }
+            continue
+        } else if kw == "limits" {
+            parse_limits_directive(line_no, rest, mut spec.config.limits)?
+            continue
+        } else if kw == "stage" {
+            let toks = split_tokens(rest)
+            if toks.is_empty() {
+                fail BuildError.Parse { line: line_no, message: "stage requires a name" }
+            }
+            let sname = unquote(toks[0])
+            spec.stages.push(Stage { name: sname, base_image: "scratch" })
+            cur_idx = spec.stages.len() - 1
+            in_stage = rest.ends_with("{")
+            continue
+        }
+
+        // Stage-level instructions (also allowed at top-level for single-stage Vesselfiles).
+        let idx = if in_stage { cur_idx } else { ensure_default_stage(mut spec) }
+
+        if kw == "from" {
+            spec.stages[idx].base_image = unquote(rest)
+        } else if kw == "workdir" {
+            spec.stages[idx].instructions.push(Instruction.Workdir(unquote(rest)))
+        } else if kw == "cache" {
+            spec.stages[idx].cache_mounts.push(unquote(rest))
+        } else if kw == "secret" {
+            spec.stages[idx].secrets.push(unquote(rest))
+        } else if kw == "env" {
+            if (try rest.find("=")).ok() is .Some(eq) {
+                let k = rest[0..eq].trim()
+                let v = unquote(rest[eq + 1..rest.len()])
+                spec.stages[idx].instructions.push(Instruction.Env { key: k, value: v })
+            } else {
+                fail BuildError.Parse { line: line_no, message: "env expects KEY=\"VALUE\"" }
+            }
+        } else if kw == "arg" {
+            if (try rest.find("=")).ok() is .Some(eq) {
+                let k = rest[0..eq].trim()
+                let v = unquote(rest[eq + 1..rest.len()])
+                spec.stages[idx].instructions.push(Instruction.Arg { key: k, default_val: v })
+            } else {
+                spec.stages[idx].instructions.push(Instruction.Arg { key: unquote(rest), default_val: "" })
+            }
+        } else if kw == "copy" {
+            let toks = split_tokens(rest)
+            let from_stage: Option<str> = .None
+            let pos: Vec<str> = []
+            for t in toks {
+                if t.starts_with("--from=") {
+                    from_stage = .Some(unquote(t[7..t.len()]))
+                } else {
+                    pos.push(t.clone())
+                }
+            }
+            if pos.len() < 2 {
+                fail BuildError.Parse { line: line_no, message: "copy requires <src> <dst>" }
+            }
+            spec.stages[idx].instructions.push(Instruction.Copy {
+                from_stage: from_stage,
+                src: pos[0].clone(),
+                dst: pos[pos.len() - 1].clone(),
+            })
+        } else if kw == "run" {
+            let caches = spec.stages[idx].cache_mounts.clone()
+            let secrets = spec.stages[idx].secrets.clone()
+            spec.stages[idx].instructions.push(Instruction.Run {
+                command: unquote(rest),
+                cache_mounts: caches,
+                secrets: secrets,
+            })
+        } else if kw == "expose" {
+            spec.stages[idx].instructions.push(Instruction.Expose(unquote(rest)))
+        } else if kw == "user" {
+            spec.stages[idx].instructions.push(Instruction.User(unquote(rest)))
+        } else if kw == "label" {
+            if (try rest.find("=")).ok() is .Some(eq) {
+                spec.stages[idx].instructions.push(Instruction.Label {
+                    key: rest[0..eq].trim(),
+                    value: unquote(rest[eq + 1..rest.len()]),
+                })
+            } else {
+                fail BuildError.Parse { line: line_no, message: "label expects key=\"value\"" }
+            }
+        } else if kw == "volume" {
+            spec.stages[idx].instructions.push(Instruction.Volume(unquote(rest)))
+        } else if kw == "entrypoint" {
+            let args = match parse_json_string_array(rest) {
+                .Some(a) => a,
+                .None => split_tokens(rest),
+            }
+            spec.stages[idx].instructions.push(Instruction.Entrypoint(args))
+        } else if kw == "cmd" {
+            let args = match parse_json_string_array(rest) {
+                .Some(a) => a,
+                .None => split_tokens(rest),
+            }
+            spec.stages[idx].instructions.push(Instruction.Cmd(args))
+        } else if kw == "stopsignal" {
+            spec.stages[idx].instructions.push(Instruction.StopSignal(unquote(rest)))
+        } else if kw == "healthcheck" {
+            spec.stages[idx].instructions.push(Instruction.Healthcheck(unquote(rest)))
+        } else {
+            fail BuildError.Parse { line: line_no, message: "unknown Vesselfile directive: $kw" }
+        }
+    }
+
+    if in_stage {
+        fail BuildError.Parse { line: line_no, message: "unclosed stage block (missing '}')" }
+    }
+    if spec.stages.is_empty() {
+        fail BuildError.Parse { line: 1, message: "Vesselfile defines no stages" }
+    }
+    spec
+}
+
+/// Auto-detects `Vesselfile` vs `Dockerfile` by filename or leading directive and parses it.
+pub fn parse_buildfile(filename: str, src: str) -> BuildSpec fails { BuildError } {
+    if filename.ends_with("Vesselfile") || filename.ends_with(".vessel") {
+        return parse_vesselfile(src)?
+    }
+    if filename.ends_with("Dockerfile") || filename.ends_with("Containerfile") {
+        return parse_dockerfile(src)?
+    }
+    // Sniff content when filename is custom
+    for raw in src.lines() {
+        let t = raw.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("vessel ") || t.starts_with("stage ") || t.starts_with("compress ") || t.starts_with("from ") {
+            return parse_vesselfile(src)?
+        }
+        break
+    }
+    parse_dockerfile(src)?
+}

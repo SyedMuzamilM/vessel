@@ -1,0 +1,172 @@
+/// Unified Build AST shared by both native `Vesselfile` and compatible `Dockerfile` inputs.
+namespace vessel.build
+
+/// Source syntax flavor detected for a build file.
+@derive(Copy, Eq, Show)
+pub enum BuildFileKind {
+    Vesselfile,
+    Dockerfile,
+}
+
+/// Errors raised during parsing, DAG validation, or OCI image building.
+@derive(Eq, Show)
+pub enum BuildError {
+    Parse { line: u64, message: str },
+    CycleDetected(str),
+    UnknownStage(str),
+    Store(vessel.store.StoreError),
+    Io(str),
+}
+
+/// Single normalized build instruction inside a stage.
+@derive(Eq, Show)
+pub enum Instruction {
+    Workdir(str),
+    Env { key: str, value: str },
+    Arg { key: str, default_val: str },
+    Copy { from_stage: Option<str>, src: str, dst: str },
+    Add { src: str, dst: str },
+    Run { command: str, cache_mounts: Vec<str>, secrets: Vec<str> },
+    Expose(str),
+    User(str),
+    Label { key: str, value: str },
+    Volume(str),
+    Entrypoint(Vec<str>),
+    Cmd(Vec<str>),
+    StopSignal(str),
+    Healthcheck(str),
+}
+
+/// One build stage (`FROM <base> AS <name>` or `stage <name> { ... }`).
+@derive(Eq, Show)
+pub struct Stage {
+    pub name: str,
+    pub base_image: str,
+    pub instructions: Vec<Instruction> = [],
+    pub cache_mounts: Vec<str> = [],
+    pub secrets: Vec<str> = [],
+}
+
+/// Global image compression, squashing, isolation, and resource defaults.
+@derive(Copy, Eq, Show)
+pub struct BuildConfig {
+    pub compression: vessel.oci.LayerCompression = .Zstd,
+    pub squash: bool = false,
+    pub isolation: vessel.oci.IsolationMode = .Container,
+    pub limits: vessel.oci.ResourceLimits = vessel.oci.ResourceLimits {},
+}
+
+/// Parsed multi-stage build specification ready for DAG planning & execution.
+@derive(Eq, Show)
+pub struct BuildSpec {
+    pub kind: BuildFileKind,
+    pub config: BuildConfig = BuildConfig {},
+    pub stages: Vec<Stage> = [],
+}
+
+/// Strips matching surrounding single or double quotes from `s`.
+pub fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t
+}
+
+/// Splits a shell-like line into tokens respecting double/single quotes.
+pub fn split_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let in_quote: u8 = 0
+    let has_token = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_quote != 0 {
+            if b == in_quote {
+                in_quote = 0
+            } else {
+                cur.push(line[i..i + 1])
+            }
+        } else if b == '"' || b == '\'' {
+            in_quote = b
+            has_token = true
+        } else if b == ' ' || b == '\t' {
+            if has_token {
+                out.push(cur.clone())
+                cur = ""
+                has_token = false
+            }
+        } else {
+            cur.push(line[i..i + 1])
+            has_token = true
+        }
+    }
+    if has_token {
+        out.push(cur)
+    }
+    out
+}
+
+/// Parses a JSON string array like `["/server", "--port", "8080"]`, or returns `None` if not exec form.
+pub fn parse_json_string_array(raw: str) -> Option<Vec<str>> {
+    let t = raw.trim()
+    if !t.starts_with("[") || !t.ends_with("]") {
+        return .None
+    }
+    (try std.json.decode<Vec<str>>(t)).ok()
+}
+
+/// Parses human-readable byte sizes (`256m`, `1g`, `512k`, `1048576`) into raw bytes.
+pub fn parse_byte_size(raw: str) -> u64 fails { std.Malformed } {
+    let t = unquote(raw)
+    if t.is_empty() { fail std.Malformed { at: 0 } }
+    let last = t.byte(t.len() - 1)
+    let mult: u64 = if last == 'k' || last == 'K' {
+        1024
+    } else if last == 'm' || last == 'M' {
+        1_048_576
+    } else if last == 'g' || last == 'G' {
+        1_073_741_824
+    } else {
+        1
+    }
+    let num_s = if mult == 1 { t } else { t[0..t.len() - 1].clone() }
+    let n = std.num.parse_u64(num_s) catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0 },
+        std.Overflow { .. } => fail std.Malformed { at: 0 },
+    }
+    n * mult
+}
+
+/// Parses CPU cores like `"0.5"`, `"1"`, `"2.5"` into cgroup v2 microseconds per 100ms period.
+pub fn parse_cpu_quota_us(raw: str) -> u64 fails { std.Malformed } {
+    let t = unquote(raw)
+    if t.is_empty() { fail std.Malformed { at: 0 } }
+    if (try t.find(".")).ok() is .Some(dot) {
+        let whole_s = t[0..dot]
+        let frac_s = t[dot + 1..t.len()]
+        let whole = if whole_s.is_empty() { 0 } else {
+            std.num.parse_u64(whole_s) catch {
+                std.Malformed { .. } => fail std.Malformed { at: 0 },
+                std.Overflow { .. } => fail std.Malformed { at: 0 },
+            }
+        }
+        let frac_digit = if frac_s.is_empty() { 0 } else {
+            std.num.parse_u64(frac_s[0..1]) catch {
+                std.Malformed { .. } => fail std.Malformed { at: 0 },
+                std.Overflow { .. } => fail std.Malformed { at: 0 },
+            }
+        }
+        whole * 100_000 + frac_digit * 10_000
+    } else {
+        let whole = std.num.parse_u64(t) catch {
+            std.Malformed { .. } => fail std.Malformed { at: 0 },
+            std.Overflow { .. } => fail std.Malformed { at: 0 },
+        }
+        whole * 100_000
+    }
+}

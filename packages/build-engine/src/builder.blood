@@ -1,0 +1,425 @@
+/// Reproducible OCI image builder with BLAKE3 step caching, multi-stage artifact copying, and squashing.
+namespace vessel.build
+
+/// Options controlling a `build_image` invocation.
+@derive(Eq, Show)
+pub struct BuildOptions {
+    pub tag: str = "",
+    pub target_stage: str = "",
+    pub use_cache: bool = true,
+    pub override_squash: Option<bool> = .None,
+    pub override_compression: Option<vessel.oci.LayerCompression> = .None,
+}
+
+/// Summary produced after building and storing an OCI image.
+@derive(Eq, Show)
+pub struct BuildResult {
+    pub tag: str,
+    pub manifest_digest: str,
+    pub config_digest: str,
+    pub layer_count: u64,
+    pub total_compressed_bytes: u64,
+    pub total_uncompressed_bytes: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub squashed: bool,
+    pub stages_executed: Vec<str>,
+    pub stages_pruned: Vec<str>,
+}
+
+priv fn expand_vars(input: str, vars: Map<str, str>) -> str {
+    let out = input.clone()
+    for k in vars.keys_view() {
+        if vars.lookup(k) is .Some(v) {
+            out = out.replace("$${$k}", v)
+            out = out.replace("$$$k", v)
+        }
+    }
+    out
+}
+
+priv fn collect_dir_files(
+    root: str,
+    rel: str,
+    ignore_prefix: str,
+    rules: IgnoreRules,
+    mut out: Vec<(str, Vec<u8>)>,
+) needs { std.sys.Fs } fails { BuildError } {
+    let cur = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(cur) catch {
+        std.sys.IoError { .. } => fail BuildError.Io("failed listing context dir: $cur"),
+    }
+    // Sort names for deterministic traversal
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+
+    for name in names {
+        let child_rel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        let ignore_rel = if ignore_prefix.is_empty() { child_rel.clone() } else { "${ignore_prefix}/${child_rel}" }
+        if rules.is_ignored(ignore_rel) {
+            continue
+        }
+        let child_full = std.path.join(root, child_rel)
+        let st = std.sys.Fs.lstat(child_full) catch {
+            std.sys.IoError { .. } => fail BuildError.Io("failed stat on context path: $child_full"),
+        }
+        if st.kind is .Dir {
+            collect_dir_files(root, child_rel, ignore_prefix, rules, mut out)?
+        } else if st.kind is .File {
+            let data = std.sys.Fs.read(child_full) catch {
+                std.sys.IoError { .. } => fail BuildError.Io("failed reading context file: $child_full"),
+            }
+            out.push((child_rel, data))
+        }
+    }
+}
+
+priv fn load_ignore_rules(context_dir: str) -> IgnoreRules needs { std.sys.Fs } {
+    let v_ignore = std.path.join(context_dir, ".vesselignore")
+    if (try std.sys.Fs.read_text(v_ignore)).ok() is .Some(t) {
+        return IgnoreRules.parse(t)
+    }
+    let d_ignore = std.path.join(context_dir, ".dockerignore")
+    if (try std.sys.Fs.read_text(d_ignore)).ok() is .Some(t) {
+        return IgnoreRules.parse(t)
+    }
+    IgnoreRules {}
+}
+
+priv fn normalize_dest_path(workdir: str, dst: str, src_rel: str, single_file: bool) -> str {
+    let base_dst = if dst == "." || dst == "./" {
+        if workdir.is_empty() || workdir == "/" { "" } else { workdir.clone() }
+    } else if dst.starts_with("/") {
+        dst.clone()
+    } else if workdir.is_empty() || workdir == "/" {
+        dst.clone()
+    } else {
+        "${workdir}/${dst}"
+    }
+    let trimmed_dst = if base_dst.starts_with("/") { base_dst[1..base_dst.len()].clone() } else { base_dst }
+    let trimmed_no_slash = if trimmed_dst.ends_with("/") { trimmed_dst[0..trimmed_dst.len() - 1].clone() } else { trimmed_dst.clone() }
+
+    if single_file && !dst.ends_with("/") && !trimmed_no_slash.is_empty() {
+        return trimmed_no_slash
+    }
+    if trimmed_no_slash.is_empty() {
+        return src_rel.clone()
+    }
+    "${trimmed_no_slash}/${src_rel}"
+}
+
+priv fn read_context_selection(
+    context_dir: str,
+    src_spec: str,
+    rules: IgnoreRules,
+) -> (Vec<(str, Vec<u8>)>, bool) needs { std.sys.Fs } fails { BuildError } {
+    if src_spec == "." || src_spec == "./" {
+        let files: Vec<(str, Vec<u8>)> = []
+        collect_dir_files(context_dir, "", "", rules, mut files)?
+        return (files, false)
+    }
+    let clean_src = vessel.store.sanitize_tar_path(src_spec) catch {
+        std.Malformed { .. } => fail BuildError.Io("invalid COPY source path: $src_spec"),
+    }
+    let full = std.path.join(context_dir, clean_src)
+    let st = std.sys.Fs.lstat(full) catch {
+        std.sys.IoError { .. } => fail BuildError.Io("COPY source not found: $src_spec"),
+    }
+    if st.kind is .Dir {
+        let files: Vec<(str, Vec<u8>)> = []
+        collect_dir_files(full, "", clean_src, rules, mut files)?
+        (files, false)
+    } else {
+        let data = std.sys.Fs.read(full) catch {
+            std.sys.IoError { .. } => fail BuildError.Io("failed reading COPY file: $src_spec"),
+        }
+        ([(clean_src, data)], true)
+    }
+}
+
+priv struct StageSnapshot {
+    pub files: Map<str, Vec<u8>>,
+    pub layer_tars: Vec<Vec<u8>>,
+    pub layer_descs: Vec<vessel.oci.Descriptor>,
+    pub config: vessel.oci.ImageConfig,
+}
+
+priv fn compute_step_cache_key(parent_key: str, desc: str, payload: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(parent_key))
+    h.update(std.bytes.of_str("\0"))
+    h.update(std.bytes.of_str(desc))
+    h.update(std.bytes.of_str("\0"))
+    h.update(payload)
+    std.enc.hex_32(h.finish())
+}
+
+/// Builds a `BuildSpec` from `context_dir` and commits the resulting OCI image into `store`.
+pub fn build_image(
+    store: vessel.store.Store,
+    spec: BuildSpec,
+    context_dir: str,
+    opts: BuildOptions,
+) -> BuildResult needs { std.sys.Fs } fails { BuildError } {
+    let plan = plan_dag(spec, opts.target_stage)?
+    let rules = load_ignore_rules(context_dir)
+    let codec = match opts.override_compression {
+        .Some(c) => c,
+        .None => spec.config.compression,
+    }
+    let squash = match opts.override_squash {
+        .Some(s) => s,
+        .None => spec.config.squash,
+    }
+    let media_type = vessel.oci.media_type_for_compression(codec)
+
+    let stage_by_name: Map<str, Stage> = Map.new()
+    for st in spec.stages {
+        stage_by_name.insert(st.name.clone(), st.clone())
+    }
+
+    let snapshots: Map<str, StageSnapshot> = Map.new()
+    let cache_hits: u64 = 0
+    let cache_misses: u64 = 0
+
+    for st_name in plan.order {
+        let .Some(stage) = stage_by_name.lookup(st_name) else {
+            fail BuildError.UnknownStage("missing stage: $st_name")
+        }
+
+        // Initialize stage state from scratch, another stage, or an existing local OCI image.
+        let snap = StageSnapshot {
+            files: Map.new(),
+            layer_tars: [],
+            layer_descs: [],
+            config: vessel.oci.ImageConfig {},
+        }
+        let parent_key = "base:${stage.base_image}"
+
+        if stage.base_image != "scratch" {
+            if snapshots.lookup(stage.base_image) is .Some(prev) {
+                snap = prev
+                parent_key = "stage:${stage.base_image}"
+            } else if (try store.get_manifest(stage.base_image)).ok() is .Some((base_digest, base_manifest)) {
+                parent_key = "image:${base_digest}"
+                if (try store.get_config(base_manifest)).ok() is .Some(base_cfg) {
+                    snap.config = base_cfg
+                }
+                for layer in base_manifest.layers {
+                    snap.layer_descs.push(layer.clone())
+                    if (try store.get_blob(layer.digest)).ok() is .Some(raw_b) {
+                        let lc = vessel.oci.compression_of_media_type(layer.media_type)
+                        if (try vessel.store.decompress_layer(raw_b, lc, vessel.store.DEFAULT_MAX_LAYER_BYTES)).ok() is .Some(tb) {
+                            if (try vessel.store.decode_tar(tb)).ok() is .Some(entries) {
+                                for e in entries {
+                                    if e.kind == .File {
+                                        snap.files.insert(e.path.clone(), e.data.clone())
+                                    }
+                                }
+                            }
+                            snap.layer_tars.push(tb)
+                        }
+                    }
+                }
+            }
+        }
+
+        let vars: Map<str, str> = Map.new()
+        let workdir = snap.config.config.working_dir.clone()
+
+        for instr in stage.instructions {
+            match instr {
+                .Arg { key, default_val } => {
+                    vars.insert(key.clone(), default_val.clone())
+                },
+                .Env { key, value } => {
+                    let v = expand_vars(value, vars)
+                    vars.insert(key.clone(), v.clone())
+                    snap.config.config.env.push("${key}=${v}")
+                    snap.config.history.push(vessel.oci.HistoryEntry {
+                        created_by: "ENV ${key}=${v}",
+                        empty_layer: true,
+                    })
+                },
+                .Workdir(dir) => {
+                    workdir = expand_vars(dir, vars)
+                    snap.config.config.working_dir = workdir.clone()
+                    snap.config.history.push(vessel.oci.HistoryEntry {
+                        created_by: "WORKDIR ${workdir}",
+                        empty_layer: true,
+                    })
+                },
+                .Expose(p) => {
+                    snap.config.config.exposed_ports.push(expand_vars(p, vars))
+                },
+                .User(u) => {
+                    snap.config.config.user = expand_vars(u, vars)
+                },
+                .Label { key, value } => {
+                    snap.config.config.labels.insert(key.clone(), expand_vars(value, vars))
+                },
+                .Entrypoint(args) => {
+                    snap.config.config.entrypoint = args.clone()
+                },
+                .Cmd(args) => {
+                    snap.config.config.cmd = args.clone()
+                },
+                .StopSignal(sig) => {
+                    snap.config.config.stop_signal = sig.clone()
+                },
+                .Copy { from_stage, src, dst } => {
+                    let src_x = expand_vars(src, vars)
+                    let dst_x = expand_vars(dst, vars)
+                    let tar_entries: Vec<vessel.store.TarEntry> = []
+
+                    if from_stage is .Some(fs_name) {
+                        let .Some(src_snap) = snapshots.lookup(fs_name) else {
+                            fail BuildError.UnknownStage("COPY --from references unknown stage: $fs_name")
+                        }
+                        let clean_src = vessel.store.sanitize_tar_path(src_x) catch {
+                            std.Malformed { .. } => fail BuildError.Io("invalid stage COPY path: $src_x"),
+                        }
+                        if src_snap.files.lookup(clean_src) is .Some(data) {
+                            let dest_p = normalize_dest_path(workdir, dst_x, clean_src, true)
+                            snap.files.insert(dest_p.clone(), data.clone())
+                            tar_entries.push(vessel.store.TarEntry.file(dest_p, 0o755, move data))
+                        } else {
+                            let prefix = "${clean_src}/"
+                            for k in src_snap.files.keys_view() {
+                                if k.starts_with(prefix) {
+                                    if src_snap.files.lookup(k) is .Some(data) {
+                                        let tail = k[prefix.len()..k.len()].clone()
+                                        let dest_p = normalize_dest_path(workdir, dst_x, tail, false)
+                                        snap.files.insert(dest_p.clone(), data.clone())
+                                        tar_entries.push(vessel.store.TarEntry.file(dest_p, 0o644, move data))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let (picked, is_single) = read_context_selection(context_dir, src_x, rules)?
+                        for (rel_p, data) in picked {
+                            let dest_p = normalize_dest_path(workdir, dst_x, rel_p, is_single)
+                            snap.files.insert(dest_p.clone(), data.clone())
+                            tar_entries.push(vessel.store.TarEntry.file(dest_p, 0o644, data.clone()))
+                        }
+                    }
+
+                    if !tar_entries.is_empty() {
+                        let tar_bytes = vessel.store.encode_tar(tar_entries)
+                        let step_key = compute_step_cache_key(parent_key, "COPY:${src_x}->${dst_x}:${media_type}", tar_bytes)
+                        parent_key = step_key.clone()
+                        snap.layer_tars.push(tar_bytes.clone())
+                        let diff_id = vessel.oci.Digest.sha256(tar_bytes).to_string()
+                        snap.config.rootfs.diff_ids.push(diff_id)
+
+                        let cached_desc: Option<vessel.oci.Descriptor> = .None
+                        if opts.use_cache {
+                            if (try store.cache_get(step_key)).ok() is .Some(.Some(hit_digest)) {
+                                if (try store.get_blob(hit_digest)).ok() is .Some(hit_bytes) {
+                                    cache_hits += 1
+                                    cached_desc = .Some(vessel.oci.Descriptor {
+                                        media_type: media_type.clone(),
+                                        digest: hit_digest,
+                                        size: hit_bytes.len(),
+                                    })
+                                }
+                            }
+                        }
+
+                        if cached_desc is .Some(d) {
+                            snap.layer_descs.push(d)
+                        } else {
+                            cache_misses += 1
+                            let compressed = vessel.store.compress_layer(tar_bytes, codec)
+                            let desc = store.put_blob(media_type, compressed) catch {
+                                e => fail BuildError.Store(e),
+                            }
+                            if opts.use_cache {
+                                store.cache_put(step_key, desc.digest) catch {
+                                    e => fail BuildError.Store(e),
+                                }
+                            }
+                            snap.layer_descs.push(desc)
+                        }
+                        snap.config.history.push(vessel.oci.HistoryEntry {
+                            created_by: "COPY ${src_x} ${dst_x}",
+                            empty_layer: false,
+                        })
+                    }
+                },
+                .Run { command, .. } => {
+                    // Record RUN in history (shell execution inside Linux micro-VM/runtime happens when runtime backend is attached).
+                    snap.config.history.push(vessel.oci.HistoryEntry {
+                        created_by: "RUN ${expand_vars(command, vars)}",
+                        empty_layer: true,
+                    })
+                },
+                _ => {},
+            }
+        }
+        snapshots.insert(st_name.clone(), snap)
+    }
+
+    let final_name = plan.order[plan.order.len() - 1].clone()
+    let .Some(final_snap) = snapshots.lookup(final_name) else {
+        fail BuildError.UnknownStage("final stage missing after execution")
+    }
+
+    // Optional layer squashing: collapse all final-stage files into 1 minimal deterministic layer!
+    let out_layers: Vec<vessel.oci.Descriptor> = []
+    let total_uncompressed: u64 = 0
+
+    if squash && !final_snap.files.is_empty() {
+        let entries: Vec<vessel.store.TarEntry> = []
+        for k in final_snap.files.keys_view() {
+            if final_snap.files.lookup(k) is .Some(data) {
+                entries.push(vessel.store.TarEntry.file(k, 0o644, move data))
+            }
+        }
+        let squashed_tar = vessel.store.encode_tar(entries)
+        total_uncompressed = squashed_tar.len()
+        let compressed = vessel.store.compress_layer(squashed_tar, codec)
+        let desc = store.put_blob(media_type, compressed) catch {
+            e => fail BuildError.Store(e),
+        }
+        out_layers.push(desc)
+        final_snap.config.rootfs.diff_ids = [vessel.oci.Digest.sha256(squashed_tar).to_string()]
+    } else {
+        for ld in final_snap.layer_descs {
+            out_layers.push(ld.clone())
+        }
+        for tb in final_snap.layer_tars {
+            total_uncompressed += tb.len()
+        }
+    }
+
+    let cfg_json = final_snap.config.encode_json()
+    let cfg_desc = store.put_blob(vessel.oci.OCI_IMAGE_CONFIG, std.bytes.of_str(cfg_json)) catch {
+        e => fail BuildError.Store(e),
+    }
+    let manifest = vessel.oci.ImageManifest {
+        config: cfg_desc.clone(),
+        layers: out_layers,
+    }
+    let total_compressed = manifest.total_layer_bytes()
+    let layer_count = manifest.layers.len()
+    let m_desc = store.put_manifest(opts.tag, manifest) catch {
+        e => fail BuildError.Store(e),
+    }
+
+    BuildResult {
+        tag: opts.tag.clone(),
+        manifest_digest: m_desc.digest,
+        config_digest: cfg_desc.digest,
+        layer_count: layer_count,
+        total_compressed_bytes: total_compressed,
+        total_uncompressed_bytes: total_uncompressed,
+        cache_hits: cache_hits,
+        cache_misses: cache_misses,
+        squashed: squash,
+        stages_executed: plan.order,
+        stages_pruned: plan.pruned_stages,
+    }
+}

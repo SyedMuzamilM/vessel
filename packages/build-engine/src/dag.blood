@@ -1,0 +1,155 @@
+/// Multi-stage Build DAG planner, dead-stage elimination, cycle detection, and size/security advisor.
+namespace vessel.build
+
+/// Resolved topological build plan for a target stage.
+@derive(Eq, Show)
+pub struct DagPlan {
+    /// Stage names in topological execution order (dependencies first, target last).
+    pub order: Vec<str>,
+    /// Stage names pruned because the target stage does not depend on them.
+    pub pruned_stages: Vec<str>,
+    /// Direct dependencies for each stage name.
+    pub deps: Map<str, Vec<str>>,
+}
+
+/// Actionable optimization or security recommendation for a `BuildSpec`.
+@derive(Eq, Show)
+pub struct BuildAdvice {
+    pub severity: str,
+    pub stage: str,
+    pub message: str,
+}
+
+priv fn stage_index_map(spec: BuildSpec) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0..spec.stages.len() {
+        m.insert(spec.stages[i].name.clone(), i)
+    }
+    m
+}
+
+priv fn collect_stage_deps(stage: Stage, known: Map<str, u64>) -> Vec<str> {
+    let deps: Vec<str> = []
+    if known.contains(stage.base_image) {
+        deps.push(stage.base_image.clone())
+    }
+    for instr in stage.instructions {
+        if instr is .Copy { from_stage: .Some(fs), .. } {
+            if known.contains(fs) && !deps.contains(fs) {
+                deps.push(fs.clone())
+            }
+        }
+    }
+    deps
+}
+
+priv fn dfs_stage(
+    name: str,
+    spec: BuildSpec,
+    known: Map<str, u64>,
+    mut visiting: Set<str>,
+    mut visited: Set<str>,
+    mut order: Vec<str>,
+    mut deps_map: Map<str, Vec<str>>,
+) fails { BuildError } {
+    if visited.contains(name) { return }
+    if visiting.contains(name) {
+        fail BuildError.CycleDetected("circular stage dependency involving '$name'")
+    }
+    let .Some(idx) = known.lookup(name) else {
+        fail BuildError.UnknownStage("unknown build stage: $name")
+    }
+    visiting.insert(name.clone())
+    let deps = collect_stage_deps(spec.stages[idx], known)
+    for d in deps {
+        dfs_stage(d, spec, known, mut visiting, mut visited, mut order, mut deps_map)?
+    }
+    let _ = visiting.remove(name)
+    visited.insert(name.clone())
+    deps_map.insert(name.clone(), deps)
+    order.push(name.clone())
+}
+
+/// Computes the pruned topological execution order for `target_stage` (or the final stage if `""`).
+pub fn plan_dag(spec: BuildSpec, target_stage: str) -> DagPlan fails { BuildError } {
+    if spec.stages.is_empty() {
+        fail BuildError.UnknownStage("build spec has no stages")
+    }
+    let known = stage_index_map(spec)
+    let target = if target_stage.is_empty() {
+        spec.stages[spec.stages.len() - 1].name.clone()
+    } else {
+        target_stage.clone()
+    }
+    if !known.contains(target) {
+        fail BuildError.UnknownStage("target stage not found: $target")
+    }
+
+    let visiting: Set<str> = Set.new()
+    let visited: Set<str> = Set.new()
+    let order: Vec<str> = []
+    let deps_map: Map<str, Vec<str>> = Map.new()
+
+    dfs_stage(target, spec, known, mut visiting, mut visited, mut order, mut deps_map)?
+
+    let pruned: Vec<str> = []
+    for st in spec.stages {
+        if !visited.contains(st.name) {
+            pruned.push(st.name.clone())
+        }
+    }
+    DagPlan { order: order, pruned_stages: pruned, deps: deps_map }
+}
+
+/// Inspects a `BuildSpec` and emits concrete recommendations to shrink images and speed up builds.
+pub fn analyze_spec(spec: BuildSpec) -> Vec<BuildAdvice> {
+    let advice: Vec<BuildAdvice> = []
+    if spec.config.compression == .Gzip {
+        advice.push(BuildAdvice {
+            severity: "tip",
+            stage: "*",
+            message: "Switch to `compress zstd` (Vesselfile) or `--zstd` for 15-30% smaller layers and 3-5x faster unpacks.",
+        })
+    }
+
+    let last_idx = if spec.stages.is_empty() { 0 } else { spec.stages.len() - 1 }
+    for i in 0..spec.stages.len() {
+        let st = spec.stages[i]
+        let is_final = i == last_idx
+
+        if is_final && (st.base_image.starts_with("ubuntu") || st.base_image.starts_with("debian:") || st.base_image == "node:latest" || st.base_image == "python:latest") {
+            advice.push(BuildAdvice {
+                severity: "size",
+                stage: st.name.clone(),
+                message: "Final stage uses heavy base '${st.base_image}'; prefer a multi-stage build into `scratch`, `alpine`, or `distroless`.",
+            })
+        }
+
+        let has_user = false
+        let run_count: u64 = 0
+        for instr in st.instructions {
+            match instr {
+                .User(_) => { has_user = true },
+                .Run { command, .. } => {
+                    run_count += 1
+                    if run_count > 1 && (command.contains("rm -rf") || command.contains("apt-get clean")) {
+                        advice.push(BuildAdvice {
+                            severity: "size",
+                            stage: st.name.clone(),
+                            message: "Deleting files in a separate RUN layer does not shrink the image (only adds whiteouts); combine cleanup into the install RUN or use `squash true`.",
+                        })
+                    }
+                },
+                _ => {},
+            }
+        }
+        if is_final && !has_user && st.base_image != "scratch" {
+            advice.push(BuildAdvice {
+                severity: "security",
+                stage: st.name.clone(),
+                message: "Final stage has no USER directive and defaults to root; add `user \"65532:65532\"` or drop privileges.",
+            })
+        }
+    }
+    advice
+}

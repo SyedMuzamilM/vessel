@@ -1,0 +1,227 @@
+/// Compatible Dockerfile / Containerfile parser with backslash continuations and multi-stage support.
+namespace vessel.build
+
+priv fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn join_continuations(src: str) -> Vec<(u64, str)> {
+    let logical: Vec<(u64, str)> = []
+    let lines = src.lines()
+    let acc = ""
+    let start_line: u64 = 0
+    let idx: u64 = 0
+    for raw in lines {
+        idx += 1
+        let t = raw.trim()
+        if acc.is_empty() {
+            if t.is_empty() || t.starts_with("#") {
+                continue
+            }
+            start_line = idx
+        } else {
+            if t.starts_with("#") {
+                continue
+            }
+        }
+        if t.ends_with("\\") {
+            let piece = t[0..t.len() - 1].trim()
+            if !acc.is_empty() { acc.push(" ") }
+            acc.push(piece)
+        } else {
+            if !acc.is_empty() { acc.push(" ") }
+            acc.push(t)
+            logical.push((start_line, acc.clone()))
+            acc = ""
+        }
+    }
+    if !acc.is_empty() {
+        logical.push((start_line, acc))
+    }
+    logical
+}
+
+priv fn split_keyword_rest(line: str) -> (str, str) {
+    let sp: u64 = 0
+    while sp < line.len() && line.byte(sp) != ' ' && line.byte(sp) != '\t' {
+        sp += 1
+    }
+    let kw = ascii_upper(line[0..sp].clone())
+    let rest = if sp < line.len() { line[sp..line.len()].trim() } else { "" }
+    (kw, rest)
+}
+
+priv fn parse_kv_pair(rest: str) -> (str, str) {
+    if (try rest.find("=")).ok() is .Some(eq) {
+        let k = rest[0..eq].trim()
+        let v = unquote(rest[eq + 1..rest.len()])
+        return (k, v)
+    }
+    let toks = split_tokens(rest)
+    if toks.len() >= 2 {
+        return (toks[0].clone(), toks[1].clone())
+    }
+    if toks.len() == 1 {
+        return (toks[0].clone(), "")
+    }
+    ("", "")
+}
+
+priv fn parse_exec_or_shell(rest: str) -> Vec<str> {
+    if parse_json_string_array(rest) is .Some(arr) {
+        return arr
+    }
+    ["/bin/sh", "-c", rest.clone()]
+}
+
+/// Parses a standard `Dockerfile` or `Containerfile` into a Vessel `BuildSpec`.
+pub fn parse_dockerfile(src: str) -> BuildSpec fails { BuildError } {
+    let spec = BuildSpec {
+        kind: .Dockerfile,
+        config: BuildConfig {
+            compression: .Gzip,
+            squash: false,
+            isolation: .Container,
+            limits: vessel.oci.ResourceLimits {},
+        },
+        stages: [],
+    }
+    let global_args: Vec<Instruction> = []
+    let logical = join_continuations(src)
+    let stage_idx: u64 = 0
+
+    for (line_no, line) in logical {
+        let (kw, rest) = split_keyword_rest(line)
+        if kw == "FROM" {
+            let toks = split_tokens(rest)
+            if toks.is_empty() {
+                fail BuildError.Parse { line: line_no, message: "FROM requires a base image" }
+            }
+            let base_img = toks[0].clone()
+            let stage_name = "stage-${stage_idx}"
+            if toks.len() >= 3 && ascii_upper(toks[1]) == "AS" {
+                stage_name = toks[2].clone()
+            }
+            let init_instrs: Vec<Instruction> = []
+            for a in global_args {
+                init_instrs.push(a.clone())
+            }
+            spec.stages.push(Stage {
+                name: stage_name,
+                base_image: base_img,
+                instructions: init_instrs,
+            })
+            stage_idx += 1
+            continue
+        }
+
+        if kw == "ARG" && spec.stages.is_empty() {
+            let (k, v) = parse_kv_pair(rest)
+            if k.is_empty() {
+                fail BuildError.Parse { line: line_no, message: "ARG requires a variable name" }
+            }
+            global_args.push(Instruction.Arg { key: k, default_val: v })
+            continue
+        }
+
+        if spec.stages.is_empty() {
+            fail BuildError.Parse { line: line_no, message: "instruction $kw appeared before FROM" }
+        }
+        let cur = spec.stages.len() - 1
+
+        if kw == "WORKDIR" {
+            spec.stages[cur].instructions.push(Instruction.Workdir(unquote(rest)))
+        } else if kw == "ENV" {
+            let (k, v) = parse_kv_pair(rest)
+            if k.is_empty() { fail BuildError.Parse { line: line_no, message: "ENV requires KEY=VALUE" } }
+            spec.stages[cur].instructions.push(Instruction.Env { key: k, value: v })
+        } else if kw == "ARG" {
+            let (k, v) = parse_kv_pair(rest)
+            if k.is_empty() { fail BuildError.Parse { line: line_no, message: "ARG requires a name" } }
+            spec.stages[cur].instructions.push(Instruction.Arg { key: k, default_val: v })
+        } else if kw == "COPY" {
+            let toks = split_tokens(rest)
+            let from_stage: Option<str> = .None
+            let pos_args: Vec<str> = []
+            for t in toks {
+                if t.starts_with("--from=") {
+                    from_stage = .Some(t[7..t.len()].clone())
+                } else if t.starts_with("--") {
+                    // Ignore --chown / --chmod flags for now while preserving paths
+                    continue
+                } else {
+                    pos_args.push(t.clone())
+                }
+            }
+            if pos_args.len() < 2 {
+                fail BuildError.Parse { line: line_no, message: "COPY requires <src> and <dst>" }
+            }
+            let src_p = pos_args[0].clone()
+            let dst_p = pos_args[pos_args.len() - 1].clone()
+            spec.stages[cur].instructions.push(Instruction.Copy { from_stage: from_stage, src: src_p, dst: dst_p })
+        } else if kw == "ADD" {
+            let toks = split_tokens(rest)
+            if toks.len() < 2 {
+                fail BuildError.Parse { line: line_no, message: "ADD requires <src> and <dst>" }
+            }
+            spec.stages[cur].instructions.push(Instruction.Add { src: toks[0].clone(), dst: toks[toks.len() - 1].clone() })
+        } else if kw == "RUN" {
+            let caches: Vec<str> = []
+            let secrets: Vec<str> = []
+            let cmd = rest.clone()
+            // Parse BuildKit --mount=type=cache,target=... / --mount=type=secret,id=... prefixes
+            while cmd.starts_with("--mount=") {
+                let sp = cmd.find(" ") catch { NotFound { .. } => cmd.len() }
+                let mspec = cmd[8..sp]
+                if mspec.contains("type=cache") {
+                    if (try mspec.find("target=")).ok() is .Some(ti) {
+                        let tail = mspec[ti + 7..mspec.len()]
+                        let end = tail.find(",") catch { NotFound { .. } => tail.len() }
+                        caches.push(tail[0..end].clone())
+                    }
+                } else if mspec.contains("type=secret") {
+                    if (try mspec.find("id=")).ok() is .Some(si) {
+                        let tail = mspec[si + 3..mspec.len()]
+                        let end = tail.find(",") catch { NotFound { .. } => tail.len() }
+                        secrets.push(tail[0..end].clone())
+                    }
+                }
+                cmd = if sp < cmd.len() { cmd[sp..cmd.len()].trim() } else { "" }
+            }
+            spec.stages[cur].instructions.push(Instruction.Run { command: cmd, cache_mounts: caches, secrets: secrets })
+        } else if kw == "EXPOSE" {
+            spec.stages[cur].instructions.push(Instruction.Expose(rest.clone()))
+        } else if kw == "USER" {
+            spec.stages[cur].instructions.push(Instruction.User(unquote(rest)))
+        } else if kw == "LABEL" {
+            let (k, v) = parse_kv_pair(rest)
+            spec.stages[cur].instructions.push(Instruction.Label { key: k, value: v })
+        } else if kw == "VOLUME" {
+            spec.stages[cur].instructions.push(Instruction.Volume(unquote(rest)))
+        } else if kw == "ENTRYPOINT" {
+            spec.stages[cur].instructions.push(Instruction.Entrypoint(parse_exec_or_shell(rest)))
+        } else if kw == "CMD" {
+            spec.stages[cur].instructions.push(Instruction.Cmd(parse_exec_or_shell(rest)))
+        } else if kw == "STOPSIGNAL" {
+            spec.stages[cur].instructions.push(Instruction.StopSignal(unquote(rest)))
+        } else if kw == "HEALTHCHECK" {
+            spec.stages[cur].instructions.push(Instruction.Healthcheck(rest.clone()))
+        } else {
+            fail BuildError.Parse { line: line_no, message: "unsupported Dockerfile instruction: $kw" }
+        }
+    }
+
+    if spec.stages.is_empty() {
+        fail BuildError.Parse { line: 1, message: "Dockerfile contains no FROM stage" }
+    }
+    spec
+}

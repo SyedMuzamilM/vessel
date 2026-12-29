@@ -1,0 +1,88 @@
+/// `.vesselignore` and `.dockerignore` glob matcher with negation (`!`) support.
+namespace vessel.build
+
+@derive(Eq, Show)
+pub struct IgnorePattern {
+    pub negated: bool,
+    pub pattern: str,
+}
+
+@derive(Eq, Show)
+pub struct IgnoreRules {
+    pub patterns: Vec<IgnorePattern> = [],
+}
+
+/// Parses lines of a `.vesselignore` or `.dockerignore` file.
+pub fn IgnoreRules.parse(src: str) -> IgnoreRules {
+    let patterns: Vec<IgnorePattern> = []
+    for raw in src.lines() {
+        let t = raw.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("!") && t.len() > 1 {
+            patterns.push(IgnorePattern { negated: true, pattern: t[1..t.len()].clone() })
+        } else {
+            patterns.push(IgnorePattern { negated: false, pattern: t })
+        }
+    }
+    IgnoreRules { patterns: patterns }
+}
+
+priv fn glob_match(pat: str, text: str) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+
+    while ti < text.len() {
+        if pi < pat.len() && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat.byte(pi) == '*' {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+priv fn pattern_matches_path(pat: str, rel_path: str) -> bool {
+    let clean_pat = if pat.ends_with("/") { pat[0..pat.len() - 1] } else { pat }
+    if clean_pat.is_empty() { return false }
+    if rel_path == clean_pat || rel_path.starts_with("${clean_pat}/") {
+        return true
+    }
+    if glob_match(clean_pat, rel_path) {
+        return true
+    }
+    // Also match basename when pattern has no '/'
+    if (try clean_pat.find("/")).is_err() {
+        let parts = rel_path.split("/")
+        for seg in parts {
+            if glob_match(clean_pat, seg) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if `rel_path` should be excluded from the build context.
+pub fn IgnoreRules.is_ignored(rules: IgnoreRules, rel_path: str) -> bool {
+    let ignored = false
+    for p in rules.patterns {
+        if pattern_matches_path(p.pattern, rel_path) {
+            ignored = !p.negated
+        }
+    }
+    ignored
+}
