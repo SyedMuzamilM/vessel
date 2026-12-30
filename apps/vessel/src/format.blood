@@ -33,6 +33,21 @@ pub fn format_bytes(n: u64) -> str {
     }
 }
 
+/// Formats nanosecond durations cleanly (`us`, `ms`, `s`).
+pub fn format_duration_ns(ns: u64) -> str {
+    if ns >= 1_000_000_000 {
+        let s = ns / 1_000_000_000
+        let ms = (ns % 1_000_000_000) / 1_000_000
+        "${s}.${ms} s"
+    } else if ns >= 1_000_000 {
+        let ms = ns / 1_000_000
+        let tenths = (ns % 1_000_000) / 100_000
+        "${ms}.${tenths} ms"
+    } else {
+        "${ns / 1000} us"
+    }
+}
+
 /// Locates `Vesselfile`, `Dockerfile`, or `Containerfile` in `context_dir` unless `explicit` is set.
 pub fn find_buildfile(context_dir: str, explicit: str) -> str needs { std.sys.Fs } fails { std.NotFound } {
     if !explicit.is_empty() {
@@ -73,10 +88,14 @@ pub fn print_help() needs { std.sys.Stdio } {
     println("BUILD & IMAGES:")
     println("  init [--dockerfile]           Scaffold an optimized Vesselfile (or Dockerfile) + .vesselignore")
     println("  analyze [-f <file>]           Inspect multi-stage DAG, pruned stages, and size/security advice")
-    println("  build [opts] [context]        Build an OCI image (-f, -t, --target, --zstd|--gzip, --squash, --no-cache)")
-    println("  bench [-f <file>] [context]   Benchmark cold build, warm stat-cached rebuild & direct-fd unpack")
+    println("  build [opts] [context]        Build an OCI image (-f, -t, --build-arg, --label, --platform, --target, --zstd|--gzip, --squash, --no-cache, -o, --iidfile, -q)")
+    println("  bench [-f <file>] [context]   Benchmark cold build, warm stat-cached rebuild, unpack & rootfs-cache")
     println("  images                        List locally stored OCI images")
-    println("  inspect <image>               Inspect OCI manifest, config, and layer breakdown")
+    println("  inspect <image>               Inspect OCI manifest, config, volumes, healthcheck, and layer breakdown")
+    println("  history <image>               Show OCI build history steps for an image")
+    println("  save -o <file.tar> <image>    Export an image as a portable OCI Image Layout tarball")
+    println("  load -i <file.tar> [-t tag]   Import an OCI Image Layout tarball into the local store")
+    println("  du                            Show local CAS, BLAKE3 cache, and rootfs-cache disk usage")
     println("  tag <src> <dst>               Create a new tag pointing at an existing local image")
     println("  rmi <tag>                     Remove a local image tag")
     println("  unpack <image> <dest-dir>     Unpack OCI layers (with whiteouts) into a directory")

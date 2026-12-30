@@ -26,10 +26,14 @@ services:
       - '8080:8080'
 """)?
 
-        assert run_cli("/store", ["build", "-t", "demo:1", "/proj"]) == 0
+        assert run_cli("/store", ["build", "-t", "demo:1", "-t", "demo:alias", "--label", "env=test", "/proj"]) == 0
         assert run_cli("/store", ["tag", "demo:1", "demo:latest"]) == 0
         assert run_cli("/store", ["images"]) == 0
         assert run_cli("/store", ["inspect", "demo:1"]) == 0
+        assert run_cli("/store", ["history", "demo:1"]) == 0
+        assert run_cli("/store", ["du"]) == 0
+        assert run_cli("/store", ["save", "-o", "/demo.tar", "demo:1"]) == 0
+        assert run_cli("/store", ["load", "-i", "/demo.tar", "-t", "demo:loaded"]) == 0
         assert run_cli("/store", ["create", "--name", "box1", "--memory", "128m", "--cpu", "0.5", "demo:1"]) == 0
         assert run_cli("/store", ["ps"]) == 0
         assert run_cli("/store", ["logs", "box1"]) == 0

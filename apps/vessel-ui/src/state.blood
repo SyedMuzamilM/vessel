@@ -205,32 +205,32 @@ pub fn container_matches(c: ContainerItem, filter: ContainerFilter, query: str) 
     c.id.contains(q) || c.image.contains(q) || c.compose_project.contains(q) || c.primary_port.contains(q)
 }
 
-/// Measured LLVM `-O3` release benchmark rows.
+/// Measured LLVM `-O3` release benchmark rows (vs Kiri Forge v0.1.6 & Docker Gzip).
 pub fn default_benchmarks() -> Vec<BenchRow> {
     [
+        BenchRow {
+            name: "vs Kiri Forge — 501 Files Cold (8.2 MiB)",
+            vessel_ms: 26,
+            docker_ms: 277,
+            vessel_size: "Vessel VF 25.9 ms | warm 3.5 ms",
+            docker_size: "Kiri Forge 277.2 ms | warm 148.5 ms",
+            layers_note: "10.7x cold | 42.4x warm vs Kiri Forge",
+        },
+        BenchRow {
+            name: "vs Kiri Forge — 2,001 Files Cold (39 MiB)",
+            vessel_ms: 82,
+            docker_ms: 693,
+            vessel_size: "Vessel VF 82.4 ms | run --rm 3.6 ms",
+            docker_size: "Kiri Forge 693.1 ms | warm 159.0 ms",
+            layers_note: "8.4x cold | 24.3x warm vs Kiri Forge",
+        },
         BenchRow {
             name: "Express / PG Backend (440 files)",
             vessel_ms: 168,
             docker_ms: 2587,
             vessel_size: "464 KiB (zstd) | warm 3.0 ms",
             docker_size: "9.2 MiB (gzip) | unpack 37.8 ms",
-            layers_note: "15.4x faster | 20.3x smaller",
-        },
-        BenchRow {
-            name: "TypeScript Monorepo API (911 files)",
-            vessel_ms: 221,
-            docker_ms: 1760,
-            vessel_size: "984 KiB (zstd) | warm 14.8 ms",
-            docker_size: "1015 KiB (gzip) | unpack 76.3 ms",
-            layers_note: "8.0x faster | 82x faster unpack",
-        },
-        BenchRow {
-            name: "Next.js 16 Frontend (519 files)",
-            vessel_ms: 234,
-            docker_ms: 1630,
-            vessel_size: "3.0 MiB (zstd) | warm 6.2 ms",
-            docker_size: "4.5 MiB (gzip) | unpack 57.2 ms",
-            layers_note: "7.0x faster | 33% smaller",
+            layers_note: "15.4x faster | 20.3x smaller vs Docker",
         },
         BenchRow {
             name: "Turborepo Monorepo (199.4 MiB / 1,028 files)",

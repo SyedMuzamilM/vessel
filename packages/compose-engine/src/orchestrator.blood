@@ -154,7 +154,7 @@ pub fn compose_up(
             }
         }
 
-        let _ = mgr.create(
+        let _ = mgr.create_with_meta(
             store,
             cid,
             img_tag,
@@ -162,11 +162,6 @@ pub fn compose_up(
             svc.limits,
             svc.isolation,
             true,
-        ) catch {
-            e => fail ComposeError.Runtime(e),
-        }
-        let _ = mgr.set_metadata(
-            cid,
             svc.ports,
             svc.environment,
             svc.volumes,

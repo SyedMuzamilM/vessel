@@ -1,21 +1,8 @@
 /// Built-in high-resolution benchmark command (`vessel bench [-f file] [context]`).
 namespace vessel
 
-priv fn fmt_us(ns: u64) -> str {
-    if ns >= 1_000_000_000 {
-        let s = ns / 1_000_000_000
-        let ms = (ns % 1_000_000_000) / 1_000_000
-        "${s}.${ms} s"
-    } else if ns >= 1_000_000 {
-        let ms = ns / 1_000_000
-        let tenths = (ns % 1_000_000) / 100_000
-        "${ms}.${tenths} ms"
-    } else {
-        "${ns / 1000} us"
-    }
-}
-
-/// Implements `vessel bench [-f file] [context]` — measures fresh cold build, warm stat-cached rebuild, and direct-fd unpack.
+/// Implements `vessel bench [-f file] [context]` — measures fresh cold build, warm stat-cached rebuild,
+/// zero-copy streaming unpack, and cached rootfs container prep.
 pub fn cmd_bench(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let explicit = ""
     let context_dir = "."
@@ -82,6 +69,17 @@ pub fn cmd_bench(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio
         e => { std.sys.Stdio.eprintln("unpack error: $e"); return 1 },
     }
     let unp_ns = std.sys.Clock.now() - t2
+
+    // Populate rootfs cache once, then time warm rootfs-cache hit (used by `vessel run --rm`).
+    let _ = store.ensure_rootfs_cache(cold.manifest_digest) catch {
+        e => { std.sys.Stdio.eprintln("rootfs-cache error: $e"); return 1 },
+    }
+    let t3 = std.sys.Clock.now()
+    let _ = store.ensure_rootfs_cache(cold.manifest_digest) catch {
+        e => { std.sys.Stdio.eprintln("rootfs-cache warm error: $e"); return 1 },
+    }
+    let rcache_ns = std.sys.Clock.now() - t3
+
     std.sys.Fs.remove_tree(bench_root) catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("bench: warning cleaning scratch dir"),
     }
@@ -90,8 +88,9 @@ pub fn cmd_bench(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio
     println("Vessel Benchmark — $path (${spec.kind})")
     println("  Layers:        ${cold.layer_count} (squashed: ${cold.squashed})")
     println("  Payload:       ${format_bytes(cold.total_compressed_bytes)} compressed / ${format_bytes(cold.total_uncompressed_bytes)} raw (${unp.files_written} files)")
-    println("  Fresh Cold:    ${fmt_us(cold_ns)}")
-    println("  Warm Cached:   ${fmt_us(warm_ns)} (${warm.cache_hits} hits, ${speedup}x faster than cold)")
-    println("  Direct Unpack: ${fmt_us(unp_ns)} (${unp.files_written} files)")
+    println("  Fresh Cold:    ${format_duration_ns(cold_ns)}")
+    println("  Warm Cached:   ${format_duration_ns(warm_ns)} (${warm.cache_hits} hits, ${speedup}x faster than cold)")
+    println("  Direct Unpack: ${format_duration_ns(unp_ns)} (${unp.files_written} files)")
+    println("  Rootfs Cache:  ${format_duration_ns(rcache_ns)} (warm snapshot hit)")
     0
 }

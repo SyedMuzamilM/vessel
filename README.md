@@ -97,7 +97,42 @@ stage runner {
 
 All benchmarks were executed on macOS Apple Silicon (`Darwin arm64`) across real TypeScript/Node/Next.js codebases and a 6-stage polyglot stress workload, measuring **fresh cold build**, **container execution (`vessel run`)**, **warm BLAKE3-cached rebuild**, **1-file incremental edit rebuild**, and **layer unpack speed**.
 
-### Build Speed, Warm Cache & Unpack Performance (LLVM `-O3` Release)
+### Head-to-Head Comparison: Vessel vs Kiri (`kiri` / `kiri-forge`) vs Classic Docker
+
+[Kiri](https://github.com/libracoder/kiri) (and its standalone Rust builder [Kiri Forge `kfg`](https://github.com/libracoder/kiri-forge)) is one of the fastest modern Docker Desktop / OrbStack alternatives. Here is an honest architectural & measured comparison on Apple Silicon (`Darwin arm64`):
+
+| Capability | Classic Docker | Kiri (`v0.3.4` + Forge `v0.1.6`) | Vessel (`v0.2.0`) |
+|---|---|---|---|
+| **Implementation** | Go (`dockerd` + `containerd` + `shim` + `runc`) + Electron GUI | Rust (`kiri` daemon + `kiri-init` + `kiri-forge` `5.9 MiB` + native GUI) | **100% Blood** zero-GC LLVM `-O3` (`vessel` **`2.3 MiB`**, `vessel-ui` **`2.2 MiB`**) |
+| **Build Model** | BuildKit daemon / container | Daemonless `kfg` (`Dockerfile`) + BuildKit fallback | Daemonless **`Vesselfile`** + drop-in **`Dockerfile` / `Containerfile`** |
+| **Layer Compression & Squashing** | Gzip multi-layer | Gzip / OCI standard layers | **Zstd by default** + deterministic `SOURCE_DATE_EPOCH=0` + **built-in `squash true`** |
+| **Incremental Build Cache** | BuildKit graph cache | Per-file step cache (`kfg`) | Dual **O(1) `lstat` `BSTAT`** (whole-build) + **per-step `SSTAT`** + **lazy `StageFile`s** (zero dead blobs for non-final stages) |
+| **Unpack & Fast Start** | Extract per container | Pre-unpacked layers + `clone3` (`~2.55 ms` warm start in VM) | Zero-copy `scan_tar_spans` streaming unpack (`open_mode_os`) + **`rootfs-cache`** (**`3.2–3.6 ms`** warm `vessel run --rm`) |
+| **Storage Analytics & Portability** | `docker system df` / `save` / `load` | `kfg du` / `prune` / `-o type=oci` / `--push` | `vessel du` / `prune` / `dedup` (FastCDC) / `save` / `load` / `-o type=oci\|local` / `history` |
+| **Live Linux VM & Docker Socket** | Docker Desktop VM + `docker.sock` | Full Docker API 1.48, CRI v1, live `hvf`/`vz` 10 MiB Linux VM, `*.kiri.local`, `kiri share` | Generates Apple `Virtualization.framework` config/entitlements, cgroups v2 & arm64/x86_64 cBPF seccomp; host rootfs execution on macOS (*live VM boot & `docker.sock` on roadmap*) |
+
+### Measured Head-to-Head Benchmarks: Vessel vs Kiri Forge (`v0.1.6`)
+
+Measured on macOS Apple Silicon (`Darwin arm64`, median of 3–5 runs, standalone mode, identical 3-stage `FROM scratch` projects with an unreachable `docs` stage):
+
+| Workload | Metric | Kiri Forge `v0.1.6` (`kfg`) | Vessel (`Dockerfile`) | Vessel (`Vesselfile` Zstd+Squash) | Vessel vs Kiri Forge |
+|---|---|---:|---:|---:|---:|
+| **Small** (`51 files`, ~0.8 MiB) | Cold Build | `208.1 ms` | `17.7 ms` | **`12.7 ms`** | **16.3x faster** |
+| | Warm Null Rebuild | `138.4 ms` | `2.8 ms` | **`2.5 ms`** | **55.4x faster** |
+| | 1-File Incremental Edit | `159.6 ms` | `6.2 ms` | **`5.8 ms`** | **27.6x faster** |
+| | `vessel run --rm` (warm rootfs) | — | — | **`3.5 ms`** | Sub-4ms launch |
+| **Medium** (`501 files`, ~8.2 MiB) | Cold Build | `277.2 ms` | `58.7 ms` | **`25.9 ms`** | **10.7x faster** |
+| | Warm Null Rebuild | `148.5 ms` | `3.6 ms` | **`3.5 ms`** | **42.4x faster** |
+| | 1-File Incremental Edit | `176.1 ms` | **`20.7 ms`** | `21.4 ms` | **8.5x faster** |
+| | `vessel run --rm` (warm rootfs) | — | — | **`3.2 ms`** | Sub-4ms launch |
+| **Large** (`2,001 files`, ~39 MiB) | Cold Build | `693.1 ms` | `219.5 ms` | **`82.4 ms`** | **8.4x faster** |
+| | Warm Null Rebuild | `159.0 ms` | **`6.6 ms`** | `7.0 ms` | **24.3x faster** |
+| | 1-File Incremental Edit | `220.1 ms` | **`60.6 ms`** | `85.2 ms` | **3.6x faster** |
+| | `vessel run --rm` (warm rootfs) | — | — | **`3.6 ms`** | **50x faster** vs re-unpacking |
+
+> **Honest scope note:** These head-to-head numbers benchmark local OCI `COPY`/`ADD`, multi-stage DAG pruning, compression, caching, and unpack/launch speed (`FROM scratch` without remote registry pulls or Linux `RUN` commands). Kiri additionally ships a full Docker Engine API 1.48 daemon, live Linux `hvf`/`vz` VM for `RUN` steps, and Kubernetes CRI v1.
+
+### Real-World Codebase Benchmarks (LLVM `-O3` Release)
 
 Measured on macOS Apple Silicon (`Darwin arm64`) via `./vessel bench` — combining exact-capacity bulk-`memcpy` tar encoding, direct non-`fsync` rootfs unpacking, O(1) `lstat` stat-indexed BLAKE3 caching, and LLVM `-O3` Zstd compression:
 
@@ -110,11 +145,11 @@ Measured on macOS Apple Silicon (`Darwin arm64`) via `./vessel bench` — combin
 | **`examples/polyglot-compose`** | `Vesselfile` (Zstd + Squash) | **1** (`docs` pruned) | **`230 B`** / `3.0 KiB` (2) | **`2.9 ms`** | **`731 us`** (3 hits) | **`727 us`** | **Sub-millisecond** warm rebuild & unpack |
 
 ### Engineering Optimizations Behind the Speedup
-1. **O(1) Stat-Indexed BLAKE3 Build Cache (`stat_cache.blood`)**: Warm rebuilds hash `(path, size, mtime_ns, inode)` via `lstat()` without reading source bytes from disk — dropping a `199.4 MiB` monorepo rebuild from **`7,853 ms` -> `7.4 ms` (1,061x faster)**.
-2. **Direct Non-`fsync` Streaming Unpack + Dir Cache (`layer.blood`)**: Replaces per-file atomic `fsync` with direct `O_WRONLY|O_CREAT|O_TRUNC` writes and deduplicated parent directory creation — dropping 911-file unpacks from **`6,269 ms` -> `76.3 ms` (82x faster)** and 440-file unpacks from **`11,252 ms` -> `37.8 ms` (298x faster)**.
-3. **Exact-Capacity Bulk-`memcpy` Tar Codec (`tar.blood`)**: Pre-computes exact archive size upfront, reuses a single 512-byte header scratch buffer, and uses bulk `push_bytes` instead of per-byte loops.
-4. **Batched In-Memory `CacheTable` + O(1) `Store.blob_size`**: Loads `cache.json` once per build, verifies cached CAS blobs via `lstat` (zero disk reads), and flushes once on exit.
-5. **Precomputed 256-Entry FastCDC Gear Table (`chunker.blood`) + LLVM `-O3` Release Builds**: Eliminates per-byte hash math and shrinks binaries to **`2.2 MiB` / `2.1 MiB`**.
+1. **Dual-Tier Stat-Indexed BLAKE3 Cache (`BSTAT` + Per-Step `SSTAT`, `stat_cache.blood`)**: Warm null rebuilds validate `(path, size, mtime_ns, inode, mode, symlink, local base digest, build args)` via `lstat()` without reading source bytes or rewriting unchanged `refs.json` (**`2.5–7.0 ms`**, **24x–55x faster than Kiri Forge**); 1-file incremental edits hit per-step `SSTAT` on every unchanged `COPY` / `COPY --from` layer with zero reads.
+2. **Lazy `StageFile`s & Zero-Waste Multi-Stage Execution (`builder.blood`)**: Non-final stages (`builder`/`deps`) and squashed final stages keep lazy host-file references instead of tarring, compressing, and writing dead intermediate CAS blobs — eliminating 2x–4x redundant compression and keeping the store free of orphaned blobs.
+3. **Index-Sorted Zero-Clone Tar Encoder & Zero-Copy Streaming Unpack (`tar.blood`, `layer.blood`)**: `encode_tar` sorts an index array without cloning file payloads; `apply_layer_to_dir` scans tar headers in-place (`scan_tar_spans`) and writes slices directly via `open_mode_os` (preserving `+x` POSIX permissions, symlinks, and hardlinks) with zero intermediate allocations.
+4. **Pre-Unpacked `rootfs-cache` & Ephemeral `run --rm` Fast Path (`cas.blood`, `exec.blood`)**: Unpacks each image manifest once into `<root>/rootfs-cache/<digest>/` and reuses it directly for `vessel run --rm` with O_APPEND logging and rootfs-aware path resolution — cutting container launches on 2,001-file images from `183 ms` to **`3.6 ms`**.
+5. **O(1) `Store.gc()` + Precomputed FastCDC Gear Table (`cas.blood`, `chunker.blood`)**: Uses `lstat` during mark-and-sweep GC (never reading dead blobs into RAM), prunes stale rootfs caches, and compiles to tiny **`2.3 MiB` / `2.2 MiB`** LLVM `-O3` binaries.
 
 ---
 
@@ -145,7 +180,7 @@ Compare any example's `Dockerfile` vs `Vesselfile` directly:
 ### Build & Test (Requires Blood `0.0.19+`)
 
 ```sh
-# Run all 34 tests (OCI spec, CAS/whiteouts/GC, build DAG, registry, runtime FSM/seccomp, Compose, TUI, Desktop UI)
+# Run all 37 tests (OCI spec, CAS/whiteouts/save-load/GC, build DAG/ADD/build-args, registry, runtime FSM/seccomp, Compose, TUI, Desktop UI)
 blood test
 
 # Type-check & lint all packages and apps
@@ -165,11 +200,15 @@ blood build vessel.ui.main -o ./vessel-ui
 # Scaffold an optimized Vesselfile (or --dockerfile) + .vesselignore
 ./vessel init
 
-# Build & inspect images
-./vessel build -t myapp:v1 .
+# Build & inspect images (supports --build-arg, --label, --platform, multiple -t, -o type=oci|local, --iidfile, -q)
+./vessel build -t myapp:v1 -t myapp:latest --build-arg ENV=prod --label tier=api .
 ./vessel images
 ./vessel inspect myapp:v1
-./vessel tag myapp:v1 myapp:latest
+./vessel history myapp:v1
+./vessel save -o myapp.oci.tar myapp:v1
+./vessel load -i myapp.oci.tar -t myapp:imported
+./vessel du
+./vessel tag myapp:v1 myapp:stable
 ./vessel unpack myapp:v1 ./out-rootfs
 
 # FastCDC deduplication report & mark-and-sweep GC

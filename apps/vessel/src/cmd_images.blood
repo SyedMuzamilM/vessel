@@ -47,6 +47,12 @@ pub fn cmd_inspect(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Std
     println("User:        ${cfg.config.user}")
     println("Entrypoint:  ${std.text.join(cfg.config.entrypoint, " ")}")
     println("Cmd:         ${std.text.join(cfg.config.cmd, " ")}")
+    if !cfg.config.volumes.is_empty() {
+        println("Volumes:     ${std.text.join(cfg.config.volumes, ", ")}")
+    }
+    if !cfg.config.healthcheck.is_empty() {
+        println("Healthcheck: ${cfg.config.healthcheck}")
+    }
     println("Total Size:  ${format_bytes(manifest.total_layer_bytes())} across ${manifest.layers.len()} layer(s)")
     for i in 0..manifest.layers.len() {
         let l = manifest.layers[i]
@@ -135,5 +141,116 @@ pub fn cmd_dedup(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     println("  Total Raw Layer Bytes: ${format_bytes(rep.total_bytes)} (${rep.total_chunks} chunks)")
     println("  Unique Chunk Bytes:    ${format_bytes(rep.unique_bytes)} (${rep.unique_chunks} chunks)")
     println("  Dedup Savings:         ${rep.savings_percent()}%")
+    0
+}
+
+/// Implements `vessel history <image>`.
+pub fn cmd_history(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel history <tag|digest>")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let (_, manifest) = store.get_manifest(args[0]) catch {
+        e => { std.sys.Stdio.eprintln("history error: $e"); return 1 },
+    }
+    let cfg = store.get_config(manifest) catch {
+        e => { std.sys.Stdio.eprintln("config error: $e"); return 1 },
+    }
+    println("STEP  TYPE    CREATED_BY")
+    for i in 0..cfg.history.len() {
+        let h = cfg.history[i]
+        let kind = if h.empty_layer { "meta " } else { "layer" }
+        println("  ${i}   ${kind}   ${h.created_by}")
+    }
+    0
+}
+
+/// Implements `vessel save -o <out.tar> <image>`.
+pub fn cmd_save(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out_path = ""
+    let image = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if !a.starts_with("-") {
+            image = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if out_path.is_empty() || image.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel save -o <archive.tar> <image>")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let n = store.save_oci_tar(image, out_path) catch {
+        e => { std.sys.Stdio.eprintln("save error: $e"); return 1 },
+    }
+    println("Saved OCI image '${image}' -> ${out_path} (${format_bytes(n)})")
+    0
+}
+
+/// Implements `vessel load -i <in.tar> [-t <tag>]`.
+pub fn cmd_load(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let in_path = ""
+    let tag = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-i" || a == "--input") && i + 1 < args.len() {
+            in_path = args[i + 1].clone()
+            i += 2
+        } else if (a == "-t" || a == "--tag") && i + 1 < args.len() {
+            tag = args[i + 1].clone()
+            i += 2
+        } else if !a.starts_with("-") {
+            in_path = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if in_path.is_empty() {
+        std.sys.Stdio.eprintln("usage: vessel load -i <archive.tar> [-t <tag>]")
+        return 1
+    }
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let digest = store.load_oci_tar(in_path, tag) catch {
+        e => { std.sys.Stdio.eprintln("load error: $e"); return 1 },
+    }
+    if tag.is_empty() {
+        println("Loaded OCI image ${digest}")
+    } else {
+        println("Loaded OCI image ${digest} as ${tag}")
+    }
+    0
+}
+
+/// Implements `vessel du` — shows local OCI store disk usage breakdown.
+pub fn cmd_du(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let store = vessel.store.Store.init(root) catch {
+        e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
+    }
+    let du = store.disk_usage() catch {
+        e => { std.sys.Stdio.eprintln("du error: $e"); return 1 },
+    }
+    let total = du.blobs_bytes + du.cache_bytes + du.rootfs_cache_bytes
+    println("Vessel Store Disk Usage (${root}):")
+    println("  Images (tags):     ${du.tags_count}")
+    println("  CAS Blobs:         ${du.blobs_count} blob(s), ${format_bytes(du.blobs_bytes)}")
+    println("  BLAKE3 Cache:      ${format_bytes(du.cache_bytes)}")
+    println("  Rootfs Cache:      ${du.rootfs_cache_count} snapshot(s), ${format_bytes(du.rootfs_cache_bytes)}")
+    println("  Total Store Size:  ${format_bytes(total)}")
     0
 }

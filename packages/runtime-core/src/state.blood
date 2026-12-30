@@ -112,8 +112,50 @@ pub fn ContainerManager.get(mgr: ContainerManager, id: str) -> ContainerRecord n
     }
 }
 
-/// Creates a full OCI container bundle (`rootfs/`, `config.json`, `seccomp.bpf`, `state.json`) from a local image.
-pub fn ContainerManager.create(
+priv fn write_file_fast(path: str, data: [u8]) needs { std.sys.Fs } fails { RuntimeError } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed opening file: $path"),
+    }
+    let wr = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close_quiet(move fd)
+    if wr.is_err() {
+        fail RuntimeError.Io("failed writing file: $path")
+    }
+}
+
+priv fn copy_rootfs_tree(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { RuntimeError } {
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed creating rootfs dir: $dst_dir"),
+    }
+    let entries = std.sys.Fs.list(src_dir) catch {
+        std.sys.IoError { .. } => fail RuntimeError.Io("failed listing cached rootfs: $src_dir"),
+    }
+    for e in entries {
+        let s = std.path.join(src_dir, e.name)
+        let d = std.path.join(dst_dir, e.name)
+        let st = std.sys.Fs.lstat(s) catch {
+            std.sys.IoError { .. } => fail RuntimeError.Io("failed stat in cached rootfs: $s"),
+        }
+        if st.kind is .Dir {
+            copy_rootfs_tree(s, d)?
+        } else if st.kind is .Symlink {
+            let tgt = std.sys.Fs.read_link(s) catch {
+                std.sys.IoError { .. } => fail RuntimeError.Io("failed reading cached symlink: $s"),
+            }
+            std.sys.Fs.symlink(tgt, d) catch {
+                std.sys.IoError { .. } => fail RuntimeError.Io("failed creating symlink: $d"),
+            }
+        } else if st.kind is .File {
+            let _ = std.sys.Fs.copy_file(s, d) catch {
+                std.sys.IoError { .. } => fail RuntimeError.Io("failed copying cached file: $s -> $d"),
+            }
+        }
+    }
+}
+
+/// Creates a full OCI container bundle (`rootfs/`, `config.json`, `seccomp.bpf`, `state.json`) from a local image,
+/// using the pre-unpacked `rootfs-cache` snapshot to avoid repeated layer decompression.
+pub fn ContainerManager.create_with_meta(
     mgr: ContainerManager,
     store: vessel.store.Store,
     id: str,
@@ -122,6 +164,11 @@ pub fn ContainerManager.create(
     limits: vessel.oci.ResourceLimits,
     isolation: vessel.oci.IsolationMode,
     rootless: bool,
+    ports: Vec<str>,
+    env: Vec<str>,
+    volumes: Vec<str>,
+    compose_project: str,
+    compose_service: str,
 ) -> ContainerRecord needs { std.sys.Fs } fails { RuntimeError } {
     let bdir = bundle_dir_of(mgr, id)
     let exists = std.sys.Fs.exists(bdir) catch {
@@ -138,10 +185,11 @@ pub fn ContainerManager.create(
         e => fail RuntimeError.Store(e),
     }
 
-    let rootfs = std.path.join(bdir, "rootfs")
-    let _ = store.unpack_image(m_digest, rootfs) catch {
+    let cached_rootfs = store.ensure_rootfs_cache(m_digest) catch {
         e => fail RuntimeError.Store(e),
     }
+    let rootfs = std.path.join(bdir, "rootfs")
+    copy_rootfs_tree(cached_rootfs, rootfs)?
 
     // Write OCI Runtime Spec config.json
     let rt_cfg = vessel.oci.RuntimeConfig.from_image(
@@ -154,16 +202,12 @@ pub fn ContainerManager.create(
         rootless,
     )
     let cfg_path = std.path.join(bdir, "config.json")
-    std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(rt_cfg.encode_json())) catch {
-        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing config.json"),
-    }
+    write_file_fast(cfg_path, std.bytes.of_str(rt_cfg.encode_json()))?
 
     // Compile and persist default Linux seccomp-BPF filter program alongside the bundle
     let bpf_bytes = compile_seccomp_bpf(.Arm64, rt_cfg.linux.seccomp_blocked_syscalls)
     let bpf_path = std.path.join(bdir, "seccomp.bpf")
-    std.sys.Fs.write_atomic(bpf_path, bpf_bytes) catch {
-        std.sys.IoError { .. } => fail RuntimeError.Io("failed writing seccomp.bpf"),
-    }
+    write_file_fast(bpf_path, bpf_bytes)?
 
     let rec = ContainerRecord {
         id: id.clone(),
@@ -174,9 +218,41 @@ pub fn ContainerManager.create(
         bundle_dir: bdir,
         rootfs_dir: rootfs,
         limits: limits,
+        ports: ports.clone(),
+        env: env.clone(),
+        volumes: volumes.clone(),
+        compose_project: compose_project.clone(),
+        compose_service: compose_service.clone(),
     }
     save_record(mgr, rec)?
     rec
+}
+
+/// Creates a full OCI container bundle (`rootfs/`, `config.json`, `seccomp.bpf`, `state.json`) from a local image.
+pub fn ContainerManager.create(
+    mgr: ContainerManager,
+    store: vessel.store.Store,
+    id: str,
+    image_ref: str,
+    override_cmd: [str],
+    limits: vessel.oci.ResourceLimits,
+    isolation: vessel.oci.IsolationMode,
+    rootless: bool,
+) -> ContainerRecord needs { std.sys.Fs } fails { RuntimeError } {
+    mgr.create_with_meta(
+        store,
+        id,
+        image_ref,
+        override_cmd,
+        limits,
+        isolation,
+        rootless,
+        [],
+        [],
+        [],
+        "",
+        "",
+    )?
 }
 
 /// Updates metadata fields (ports, env, volumes, compose project/service) on an existing container.

@@ -74,11 +74,21 @@ pub fn cmd_create(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
     let mgr = vessel.runtime.ContainerManager.init(root) catch {
         e => { std.sys.Stdio.eprintln("runtime error: $e"); return 1 },
     }
-    let rec = mgr.create(store, f.id, f.image, f.cmd_args, f.limits, f.isolation, true) catch {
+    let rec = mgr.create_with_meta(
+        store,
+        f.id,
+        f.image,
+        f.cmd_args,
+        f.limits,
+        f.isolation,
+        true,
+        f.ports,
+        f.env,
+        f.volumes,
+        "",
+        "",
+    ) catch {
         e => { std.sys.Stdio.eprintln("create error: $e"); return 1 },
-    }
-    let _ = mgr.set_metadata(rec.id, f.ports, f.env, f.volumes, "", "") catch {
-        e => { std.sys.Stdio.eprintln("metadata error: $e"); return 1 },
     }
     println("Created container '${rec.id}' (${rec.isolation})")
     println("  Bundle:  ${rec.bundle_dir}")
@@ -103,19 +113,37 @@ pub fn cmd_run(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process
     let mgr = vessel.runtime.ContainerManager.init(root) catch {
         e => { std.sys.Stdio.eprintln("runtime error: $e"); return 1 },
     }
-    if (try mgr.get(f.id)).is_ok() {
-        mgr.remove(f.id, true) catch {
-            e => { std.sys.Stdio.eprintln("cleanup error: $e"); return 1 },
+
+    // Fast path for ephemeral `--rm` runs: executes directly against the cached rootfs snapshot with zero bundle fsyncs.
+    let res = if f.auto_rm {
+        mgr.run_ephemeral(store, f.id, f.image, f.cmd_args, f.env) catch {
+            e => { std.sys.Stdio.eprintln("run error: $e"); return 1 },
         }
-    }
-    let rec = mgr.create(store, f.id, f.image, f.cmd_args, f.limits, f.isolation, true) catch {
-        e => { std.sys.Stdio.eprintln("create error: $e"); return 1 },
-    }
-    let _ = mgr.set_metadata(rec.id, f.ports, f.env, f.volumes, "", "") catch {
-        e => { std.sys.Stdio.eprintln("metadata error: $e"); return 1 },
-    }
-    let res = mgr.run_container(rec.id, f.cmd_args, f.env) catch {
-        e => { std.sys.Stdio.eprintln("run error: $e"); return 1 },
+    } else {
+        if (try mgr.get(f.id)).is_ok() {
+            mgr.remove(f.id, true) catch {
+                e => { std.sys.Stdio.eprintln("cleanup error: $e"); return 1 },
+            }
+        }
+        let rec = mgr.create_with_meta(
+            store,
+            f.id,
+            f.image,
+            f.cmd_args,
+            f.limits,
+            f.isolation,
+            true,
+            f.ports,
+            f.env,
+            f.volumes,
+            "",
+            "",
+        ) catch {
+            e => { std.sys.Stdio.eprintln("create error: $e"); return 1 },
+        }
+        mgr.run_container(rec.id, f.cmd_args, f.env) catch {
+            e => { std.sys.Stdio.eprintln("run error: $e"); return 1 },
+        }
     }
     if !res.stdout.is_empty() {
         std.sys.Stdio.write_out(res.stdout) catch {
@@ -124,11 +152,6 @@ pub fn cmd_run(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process
     }
     if !res.stderr.is_empty() {
         std.sys.Stdio.eprintln(res.stderr)
-    }
-    if f.auto_rm {
-        mgr.remove(rec.id, true) catch {
-            e => { std.sys.Stdio.eprintln("auto-rm warning: $e"); return 1 },
-        }
     }
     if res.exit_code < 0 || res.exit_code > 255 { 1 } else { res.exit_code.to_u8() }
 }

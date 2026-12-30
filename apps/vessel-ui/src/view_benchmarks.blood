@@ -14,12 +14,12 @@ pub fn draw_benchmarks(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         v.col("bench-view", ui.Box { w: .Fill, pad: ui.Insets.all(22.0), gap: 16.0 }) { mut v =>
             v.row("bench-head", ui.Box { w: .Fill, align: .Center, gap: 12.0 }) { mut v =>
                 v.col("bh-t", ui.Box { gap: 3.0 }) { mut v =>
-                    v.text("bh-title", "BENCHMARKS — VESSEL VS DOCKER GZIP", p.headline_lg)
-                    v.text("bh-sub", "Measured on Apple Silicon with LLVM -O3 release binary (2.2 MiB)", p.muted)
+                    v.text("bh-title", "BENCHMARKS — VESSEL VS KIRI FORGE & DOCKER", p.headline_lg)
+                    v.text("bh-sub", "Measured on Apple Silicon with LLVM -O3 release binary (2.3 MiB)", p.muted)
                 }
                 v.space()
                 v.text("leg-v", "VESSEL ZSTD", p.badge_crimson)
-                v.text("leg-d", "DOCKER GZIP", p.badge_high)
+                v.text("leg-d", "KIRI / DOCKER", p.badge_high)
             }
 
             v.col("bench-rows", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>

@@ -110,13 +110,20 @@ pub fn cmd_analyze(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-/// Implements `vessel build [-f file] [-t tag] [--target stage] [--zstd|--gzip] [--squash] [--no-cache] [context]`.
-pub fn cmd_build(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// Implements `vessel build [-f file] [-t tag]... [--build-arg K=V] [--label K=V] [--platform os/arch] [--target stage] [--zstd|--gzip] [--squash] [--no-cache] [--iidfile path] [-o spec] [-q] [context]`.
+pub fn cmd_build(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let explicit = ""
-    let tag = "app:latest"
+    let tags: Vec<str> = []
     let target = ""
     let context_dir = "."
     let use_cache = true
+    let quiet = false
+    let iidfile = ""
+    let output_spec = ""
+    let platform_os = "linux"
+    let platform_arch = "arm64"
+    let build_args: Map<str, str> = Map.new()
+    let extra_labels: Map<str, str> = Map.new()
     let override_squash: Option<bool> = .None
     let override_comp: Option<vessel.oci.LayerCompression> = .None
 
@@ -127,11 +134,39 @@ pub fn cmd_build(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio
             explicit = args[i + 1].clone()
             i += 2
         } else if (a == "-t" || a == "--tag") && i + 1 < args.len() {
-            tag = args[i + 1].clone()
+            tags.push(args[i + 1].clone())
             i += 2
         } else if a == "--target" && i + 1 < args.len() {
             target = args[i + 1].clone()
             i += 2
+        } else if a == "--build-arg" && i + 1 < args.len() {
+            let kv = args[i + 1]
+            if (try kv.find("=")).ok() is .Some(eq) {
+                build_args.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+            }
+            i += 2
+        } else if a == "--label" && i + 1 < args.len() {
+            let kv = args[i + 1]
+            if (try kv.find("=")).ok() is .Some(eq) {
+                extra_labels.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+            }
+            i += 2
+        } else if a == "--platform" && i + 1 < args.len() {
+            let plat = args[i + 1]
+            if (try plat.find("/")).ok() is .Some(sl) {
+                platform_os = plat[0..sl].clone()
+                platform_arch = plat[sl + 1..plat.len()].clone()
+            }
+            i += 2
+        } else if a == "--iidfile" && i + 1 < args.len() {
+            iidfile = args[i + 1].clone()
+            i += 2
+        } else if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            output_spec = args[i + 1].clone()
+            i += 2
+        } else if a == "-q" || a == "--quiet" {
+            quiet = true
+            i += 1
         } else if a == "--squash" {
             override_squash = .Some(true)
             i += 1
@@ -152,6 +187,14 @@ pub fn cmd_build(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio
         }
     }
 
+    let primary_tag = if tags.is_empty() { "app:latest" } else { tags[0].clone() }
+    let extra_tags: Vec<str> = []
+    if tags.len() > 1 {
+        for ti in 1..tags.len() {
+            extra_tags.push(tags[ti].clone())
+        }
+    }
+
     let path = find_buildfile(context_dir, explicit) catch {
         std.NotFound { .. } => {
             std.sys.Stdio.eprintln("error: no Vesselfile, Dockerfile, or Containerfile in '$context_dir'")
@@ -168,22 +211,59 @@ pub fn cmd_build(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio
     let store = vessel.store.Store.init(root) catch {
         e => { std.sys.Stdio.eprintln("store error: $e"); return 1 },
     }
+
+    let t0 = std.sys.Clock.now()
     let res = vessel.build.build_image(
         store,
         spec,
         context_dir,
         vessel.build.BuildOptions {
-            tag: tag,
+            tag: primary_tag,
+            extra_tags: extra_tags,
             target_stage: target,
             use_cache: use_cache,
             override_squash: override_squash,
             override_compression: override_comp,
+            build_args: build_args,
+            extra_labels: extra_labels,
+            platform_os: platform_os,
+            platform_arch: platform_arch,
         },
     ) catch {
         e => { std.sys.Stdio.eprintln("build error: $e"); return 1 },
     }
+    let elapsed_ns = std.sys.Clock.now() - t0
 
-    println("Built ${res.tag} (${res.manifest_digest})")
+    if !iidfile.is_empty() {
+        std.sys.write_text(iidfile, "${res.manifest_digest}\n") catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: failed writing iidfile $iidfile"); return 1 },
+        }
+    }
+
+    if !output_spec.is_empty() {
+        if output_spec.starts_with("type=oci,dest=") {
+            let dest = output_spec[14..output_spec.len()].clone()
+            let _ = store.save_oci_tar(res.manifest_digest, dest) catch {
+                e => { std.sys.Stdio.eprintln("output export error: $e"); return 1 },
+            }
+        } else if output_spec.starts_with("type=local,dest=") {
+            let dest = output_spec[16..output_spec.len()].clone()
+            let _ = store.unpack_image(res.manifest_digest, dest) catch {
+                e => { std.sys.Stdio.eprintln("output unpack error: $e"); return 1 },
+            }
+        } else {
+            let _ = store.unpack_image(res.manifest_digest, output_spec) catch {
+                e => { std.sys.Stdio.eprintln("output unpack error: $e"); return 1 },
+            }
+        }
+    }
+
+    if quiet {
+        println(res.manifest_digest)
+        return 0
+    }
+
+    println("Built ${res.tag} (${res.manifest_digest}) in ${format_duration_ns(elapsed_ns)}")
     println("  Stages:       ${std.text.join(res.stages_executed, " -> ")}")
     if !res.stages_pruned.is_empty() {
         println("  Pruned:       ${std.text.join(res.stages_pruned, ", ")}")

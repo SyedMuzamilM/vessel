@@ -31,6 +31,14 @@ pub fn run_cli(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process
         cmd_images(root)
     } else if cmd == "inspect" {
         cmd_inspect(root, rest)
+    } else if cmd == "history" {
+        cmd_history(root, rest)
+    } else if cmd == "save" {
+        cmd_save(root, rest)
+    } else if cmd == "load" {
+        cmd_load(root, rest)
+    } else if cmd == "du" {
+        cmd_du(root)
     } else if cmd == "tag" {
         cmd_tag(root, rest)
     } else if cmd == "rmi" {
