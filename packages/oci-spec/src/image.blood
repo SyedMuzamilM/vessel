@@ -107,10 +107,14 @@ pub struct ContainerConfig {
     pub working_dir: str = "",
     @std.Json(rename: "ExposedPorts")
     pub exposed_ports: Vec<str> = [],
+    @std.Json(rename: "Volumes")
+    pub volumes: Vec<str> = [],
     @std.Json(rename: "Labels")
     pub labels: Map<str, str> = Map.new(),
     @std.Json(rename: "StopSignal")
     pub stop_signal: str = "SIGTERM",
+    @std.Json(rename: "Healthcheck")
+    pub healthcheck: str = "",
 }
 
 /// Uncompressed layer diff IDs (`sha256:...` of each layer's tar bytes before compression).

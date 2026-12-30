@@ -145,3 +145,33 @@ test "FastCDC chunker detects high deduplication across similar layers" {
     assert report.unique_bytes < 55_000
     assert report.savings_percent() >= 30
 }
+
+test "OCI tar save/load round-trip, rootfs-cache, and disk usage report work cleanly" {
+    provide { std.sys.MemFs } {
+        let s1 = Store.init("/store-a")?
+        let l_tar = encode_tar([
+            TarEntry.file("bin/run.sh", 0o755, std.bytes.of_str("#!/bin/sh\necho ok\n")),
+            TarEntry.symlink("bin/latest", "run.sh"),
+        ])
+        let l_desc = s1.put_blob(vessel.oci.OCI_LAYER_TAR_ZSTD, compress_layer(l_tar, .Zstd))?
+        let cfg = vessel.oci.ImageConfig {
+            rootfs: vessel.oci.RootFs { diff_ids: [vessel.oci.Digest.sha256(l_tar).to_string()] },
+        }
+        let c_desc = s1.put_blob(vessel.oci.OCI_IMAGE_CONFIG, std.bytes.of_str(cfg.encode_json()))?
+        let m_desc = s1.put_manifest("export-me:v1", vessel.oci.ImageManifest { config: c_desc, layers: [l_desc] })?
+
+        let saved_bytes = s1.save_oci_tar("export-me:v1", "/export.tar")?
+        assert saved_bytes > 0
+
+        let s2 = Store.init("/store-b")?
+        let loaded_digest = s2.load_oci_tar("/export.tar", "imported:v1")?
+        assert loaded_digest == m_desc.digest
+        let cached_root = s2.ensure_rootfs_cache(loaded_digest)?
+        assert std.sys.Fs.read_text("${cached_root}/bin/run.sh")? == "#!/bin/sh\necho ok\n"
+
+        let du = s2.disk_usage()?
+        assert du.tags_count == 1
+        assert du.blobs_count == 3
+        assert du.rootfs_cache_count == 1
+    }
+}

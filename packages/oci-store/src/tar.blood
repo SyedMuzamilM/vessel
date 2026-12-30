@@ -7,6 +7,7 @@ pub enum TarEntryKind {
     File,
     Dir,
     Symlink,
+    Hardlink,
 }
 
 /// A single entry in an OCI layer tarball.
@@ -17,6 +18,17 @@ pub struct TarEntry {
     pub mode: u32 = 0o644,
     pub data: Vec<u8> = [],
     pub link_target: str = "",
+}
+
+/// Zero-copy header descriptor referencing a file payload slice `[data_start..data_end]` inside raw tar bytes.
+@derive(Eq, Show)
+pub struct TarSpan {
+    pub path: str,
+    pub kind: TarEntryKind,
+    pub mode: u32,
+    pub data_start: u64,
+    pub data_end: u64,
+    pub link_target: str,
 }
 
 /// Constructs a regular file tar entry.
@@ -32,6 +44,11 @@ pub fn TarEntry.dir(path: str, mode: u32) -> TarEntry {
 /// Constructs a symlink tar entry.
 pub fn TarEntry.symlink(path: str, target: str) -> TarEntry {
     TarEntry { path: path.clone(), kind: .Symlink, mode: 0o777, data: [], link_target: target.clone() }
+}
+
+/// Constructs a hardlink tar entry.
+pub fn TarEntry.hardlink(path: str, target: str) -> TarEntry {
+    TarEntry { path: path.clone(), kind: .Hardlink, mode: 0o644, data: [], link_target: target.clone() }
 }
 
 /// Sanitizes an archive entry path, stripping leading `/` or `./` and rejecting `..` traversal.
@@ -125,11 +142,13 @@ priv fn format_pax_record(key: str, val: str) -> str {
     }
 }
 
-/// Encodes entries into a deterministic, reproducible USTAR/PAX tarball (`SOURCE_DATE_EPOCH=0`) using exact pre-allocation & bulk memcpy.
+/// Encodes entries into a deterministic, reproducible USTAR/PAX tarball (`SOURCE_DATE_EPOCH=0`)
+/// using index-sorted traversal (zero payload clones), exact pre-allocation, and bulk memcpy.
 pub fn encode_tar(entries: [TarEntry]) -> Vec<u8> {
-    let sorted: Vec<TarEntry> = Vec.with_capacity(entries.len())
+    let order: Vec<u64> = Vec.with_capacity(entries.len())
     let est_size: u64 = 1024
-    for e in entries {
+    for i in 0..entries.len() {
+        let e = entries[i]
         est_size += 512
         if e.kind == .File {
             est_size += ((e.data.len() + 511) / 512) * 512
@@ -137,10 +156,12 @@ pub fn encode_tar(entries: [TarEntry]) -> Vec<u8> {
         if e.path.len() > 99 || e.link_target.len() > 100 {
             est_size += 1024
         }
-        sorted.push(e.clone())
+        order.push(i)
     }
-    sorted.sort_by { a, b =>
-        if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal }
+    order.sort_by { a, b =>
+        let pa = entries[a].path
+        let pb = entries[b].path
+        if pa < pb { .Less } else if pa > pb { .Greater } else { .Equal }
     }
 
     let out = std.bytes.Bytes.with_capacity(est_size)
@@ -151,7 +172,8 @@ pub fn encode_tar(entries: [TarEntry]) -> Vec<u8> {
         zeros.push(0)
     }
 
-    for entry in sorted {
+    for idx in order {
+        let entry = entries[idx]
         let clean = sanitize_tar_path(entry.path) catch { std.Malformed { .. } => entry.path.clone() }
         if clean.is_empty() { continue }
         let wire_name = if entry.kind == .Dir { "${clean}/" } else { clean.clone() }
@@ -159,6 +181,7 @@ pub fn encode_tar(entries: [TarEntry]) -> Vec<u8> {
             .File => '0',
             .Dir => '5',
             .Symlink => '2',
+            .Hardlink => '1',
         }
         let payload_len: u64 = if entry.kind == .File { entry.data.len() } else { 0 }
 
@@ -253,9 +276,10 @@ priv fn parse_pax_records(data: [u8], mut out_path: Option<str>, mut out_link: O
     }
 }
 
-/// Decodes a USTAR, V7, GNU, or PAX tar archive into sanitized entries using bulk `memcpy`.
-pub fn decode_tar(bytes: [u8]) -> Vec<TarEntry> fails { std.Malformed } {
-    let entries: Vec<TarEntry> = []
+/// Zero-copy header scanner for USTAR, V7, GNU, and PAX tar archives.
+/// Returns payload byte offsets `[data_start..data_end]` directly into `bytes` without copying file data.
+pub fn scan_tar_spans(bytes: [u8]) -> Vec<TarSpan> fails { std.Malformed } {
+    let spans: Vec<TarSpan> = []
     let pos: u64 = 0
     let pax_path: Option<str> = .None
     let pax_link: Option<str> = .None
@@ -280,7 +304,9 @@ pub fn decode_tar(bytes: [u8]) -> Vec<TarEntry> fails { std.Malformed } {
         if pos + padded > bytes.len() {
             fail std.Malformed { at: pos }
         }
-        let payload = bytes[pos..pos + size]
+        let data_start = pos
+        let data_end = pos + size
+        let payload = bytes[data_start..data_end]
         pos += padded
 
         if typeflag == 'x' {
@@ -322,13 +348,61 @@ pub fn decode_tar(bytes: [u8]) -> Vec<TarEntry> fails { std.Malformed } {
         if clean.is_empty() { continue }
 
         if typeflag == '5' || raw_name.ends_with("/") {
-            entries.push(TarEntry.dir(clean, mode))
+            spans.push(TarSpan {
+                path: clean,
+                kind: .Dir,
+                mode: mode,
+                data_start: 0,
+                data_end: 0,
+                link_target: "",
+            })
         } else if typeflag == '2' {
-            entries.push(TarEntry.symlink(clean, raw_link))
+            spans.push(TarSpan {
+                path: clean,
+                kind: .Symlink,
+                mode: 0o777,
+                data_start: 0,
+                data_end: 0,
+                link_target: raw_link,
+            })
+        } else if typeflag == '1' {
+            spans.push(TarSpan {
+                path: clean,
+                kind: .Hardlink,
+                mode: mode,
+                data_start: 0,
+                data_end: 0,
+                link_target: raw_link,
+            })
         } else if typeflag == '0' || typeflag == 0 {
-            let b = std.bytes.Bytes.with_capacity(payload.len())
-            b.push_bytes(payload)
-            entries.push(TarEntry.file(clean, mode, std.bytes.Bytes.into_vec(move b)))
+            spans.push(TarSpan {
+                path: clean,
+                kind: .File,
+                mode: mode,
+                data_start: data_start,
+                data_end: data_end,
+                link_target: "",
+            })
+        }
+    }
+    spans
+}
+
+/// Decodes a USTAR, V7, GNU, or PAX tar archive into owned sanitized entries using bulk `memcpy`.
+pub fn decode_tar(bytes: [u8]) -> Vec<TarEntry> fails { std.Malformed } {
+    let spans = scan_tar_spans(bytes)?
+    let entries: Vec<TarEntry> = Vec.with_capacity(spans.len())
+    for span in spans {
+        match span.kind {
+            .Dir => entries.push(TarEntry.dir(span.path, span.mode)),
+            .Symlink => entries.push(TarEntry.symlink(span.path, span.link_target)),
+            .Hardlink => entries.push(TarEntry.hardlink(span.path, span.link_target)),
+            .File => {
+                let payload = bytes[span.data_start..span.data_end]
+                let b = std.bytes.Bytes.with_capacity(payload.len())
+                b.push_bytes(payload)
+                entries.push(TarEntry.file(span.path, span.mode, std.bytes.Bytes.into_vec(move b)))
+            },
         }
     }
     entries

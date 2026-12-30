@@ -89,8 +89,10 @@ priv fn clear_directory_contents(dir: str) needs { std.sys.Fs } fails { StoreErr
     }
 }
 
-priv fn write_file_direct(path: str, data: [u8]) needs { std.sys.Fs } fails { StoreError } {
-    let fd = std.sys.Fs.open(path, .Truncate) catch {
+priv fn write_file_direct_mode(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { StoreError } {
+    let eff_mode: u32 = if (mode & 0o777) == 0 { 0o644 } else { mode & 0o777 }
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .Truncate, eff_mode) catch {
         std.sys.IoError { .. } => fail StoreError.Io("failed opening unpacked file: $path"),
     }
     let write_res = try std.sys.Fs.write_all(fd, data)
@@ -100,9 +102,10 @@ priv fn write_file_direct(path: str, data: [u8]) needs { std.sys.Fs } fails { St
     }
 }
 
-/// Applies an uncompressed OCI layer tarball onto `rootfs_dir` with cached dir creation, direct non-fsync fd writes, and whiteouts.
+/// Applies an uncompressed OCI layer tarball onto `rootfs_dir` via zero-copy streaming spans,
+/// cached dir creation, POSIX permission preservation (`open_mode_os`), symlinks/hardlinks, and whiteouts.
 pub fn apply_layer_to_dir(tar_bytes: [u8], rootfs_dir: str) -> LayerApplyStats needs { std.sys.Fs } fails { StoreError } {
-    let entries = decode_tar(tar_bytes) catch {
+    let spans = scan_tar_spans(tar_bytes) catch {
         std.Malformed { .. } => fail StoreError.Malformed("invalid tar archive in OCI layer"),
     }
     std.sys.Fs.make_dir_all(rootfs_dir) catch {
@@ -118,9 +121,9 @@ pub fn apply_layer_to_dir(tar_bytes: [u8], rootfs_dir: str) -> LayerApplyStats n
     }
 
     // Pass 1: apply OCI whiteouts before writing new entries in this layer.
-    for entry in entries {
-        if !entry.path.contains(".wh.") { continue }
-        let (parent, base) = split_parent_base(entry.path)
+    for span in spans {
+        if !span.path.contains(".wh.") { continue }
+        let (parent, base) = split_parent_base(span.path)
         if base == ".wh..wh..opq" {
             if parent.is_empty() {
                 clear_directory_contents(rootfs_dir)?
@@ -139,14 +142,14 @@ pub fn apply_layer_to_dir(tar_bytes: [u8], rootfs_dir: str) -> LayerApplyStats n
         }
     }
 
-    // Pass 2: materialize directories, regular files (direct fd without per-file fsync), and symlinks.
+    // Pass 2: materialize directories, regular files (zero-copy slice -> direct fd with mode), symlinks, and hardlinks.
     let created_dirs: Set<str> = Set.new()
     created_dirs.insert("")
 
-    for entry in entries {
-        let (parent, base) = split_parent_base(entry.path)
+    for span in spans {
+        let (parent, base) = split_parent_base(span.path)
         if base.starts_with(".wh.") { continue }
-        let full = std.path.join(rootfs_dir, entry.path)
+        let full = std.path.join(rootfs_dir, span.path)
         if !created_dirs.contains(parent) {
             let pdir = std.path.join(rootfs_dir, parent)
             std.sys.Fs.make_dir_all(pdir) catch {
@@ -154,28 +157,47 @@ pub fn apply_layer_to_dir(tar_bytes: [u8], rootfs_dir: str) -> LayerApplyStats n
             }
             created_dirs.insert(parent)
         }
-        match entry.kind {
+        match span.kind {
             .Dir => {
-                if !created_dirs.contains(entry.path) {
+                if !created_dirs.contains(span.path) {
                     std.sys.Fs.make_dir_all(full) catch {
                         std.sys.IoError { .. } => fail StoreError.Io("failed creating dir: $full"),
                     }
-                    created_dirs.insert(entry.path.clone())
+                    created_dirs.insert(span.path.clone())
                 }
                 stats.dirs_created += 1
             },
             .File => {
-                write_file_direct(full, entry.data)?
+                write_file_direct_mode(full, tar_bytes[span.data_start..span.data_end], span.mode)?
                 stats.files_written += 1
             },
             .Symlink => {
                 std.sys.Fs.remove_tree(full) catch {
                     std.sys.IoError { .. } => fail StoreError.Io("failed clearing symlink target: $full"),
                 }
-                std.sys.Fs.symlink(entry.link_target, full) catch {
+                std.sys.Fs.symlink(span.link_target, full) catch {
                     std.sys.IoError { .. } => fail StoreError.Io("failed creating symlink: $full"),
                 }
                 stats.symlinks_created += 1
+            },
+            .Hardlink => {
+                let clean_target = sanitize_tar_path(span.link_target) catch {
+                    std.Malformed { .. } => fail StoreError.Malformed("invalid hardlink target: ${span.link_target}"),
+                }
+                let src_full = std.path.join(rootfs_dir, clean_target)
+                std.sys.Fs.remove_tree(full) catch {
+                    std.sys.IoError { .. } => fail StoreError.Io("failed clearing hardlink target: $full"),
+                }
+                let linked = (try std.sys.Fs.link_os(
+                    std.path.OsPath.from_str(src_full),
+                    std.path.OsPath.from_str(full),
+                )).is_ok()
+                if !linked {
+                    let _ = std.sys.Fs.copy_file(src_full, full) catch {
+                        std.sys.IoError { .. } => fail StoreError.Io("failed materializing hardlink: $full -> $src_full"),
+                    }
+                }
+                stats.files_written += 1
             },
         }
     }

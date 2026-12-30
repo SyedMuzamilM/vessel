@@ -45,8 +45,23 @@ pub struct GcReport {
     pub bytes_reclaimed: u64,
 }
 
+/// Disk usage breakdown returned by `Store.disk_usage` (`vessel du`).
+@derive(Eq, Show, Copy)
+pub struct DiskUsageReport {
+    pub tags_count: u64,
+    pub blobs_count: u64,
+    pub blobs_bytes: u64,
+    pub cache_bytes: u64,
+    pub rootfs_cache_count: u64,
+    pub rootfs_cache_bytes: u64,
+}
+
 priv fn blobs_dir(s: Store) -> str {
     std.path.join(std.path.join(s.root, "blobs"), "sha256")
+}
+
+priv fn rootfs_cache_dir(s: Store) -> str {
+    std.path.join(s.root, "rootfs-cache")
 }
 
 priv fn refs_path(s: Store) -> str {
@@ -152,6 +167,31 @@ pub fn Store.get_blob(s: Store, digest_str: str) -> Vec<u8> needs { std.sys.Fs }
         fail StoreError.DigestMismatch { expected: expected.to_string(), actual: actual.to_string() }
     }
     data
+}
+
+/// Reads a trusted local CAS blob directly without re-hashing SHA-256 (ideal for fast local unpacks).
+pub fn Store.get_blob_fast(s: Store, digest_str: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let path = blob_path_for(s, digest_str)?
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail StoreError.NotFound("blob not found: $digest_str"),
+    }
+}
+
+/// Looks up the manifest digest bound to `tag` in `refs.json` without reading the manifest blob.
+pub fn Store.get_tag_digest(s: Store, tag: str) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let refs = load_refs(s)?
+    refs.tags.lookup(tag)
+}
+
+/// Binds `tag` directly to an existing manifest `digest` in `refs.json` (no-op if already bound).
+pub fn Store.bind_tag(s: Store, tag: str, digest: str) needs { std.sys.Fs } fails { StoreError } {
+    if tag.is_empty() { return }
+    let refs = load_refs(s)?
+    if refs.tags.lookup(tag) is .Some(cur) && cur == digest {
+        return
+    }
+    refs.tags.insert(tag.clone(), digest.clone())
+    save_refs(s, refs)?
 }
 
 priv fn load_refs(s: Store) -> RefTable needs { std.sys.Fs } fails { StoreError } {
@@ -310,7 +350,7 @@ pub fn Store.unpack_image(s: Store, tag_or_digest: str, dest_dir: str) -> Unpack
         opaque_dirs_cleared: 0,
     }
     for layer in manifest.layers {
-        let compressed = s.get_blob(layer.digest)?
+        let compressed = s.get_blob_fast(layer.digest)?
         let codec = vessel.oci.compression_of_media_type(layer.media_type)
         let tar_bytes = decompress_layer(compressed, codec, DEFAULT_MAX_LAYER_BYTES)?
         let st = apply_layer_to_dir(tar_bytes, dest_dir)?
@@ -324,15 +364,173 @@ pub fn Store.unpack_image(s: Store, tag_or_digest: str, dest_dir: str) -> Unpack
     report
 }
 
-/// Runs mark-and-sweep garbage collection, deleting any blob not reachable from a live tag.
+/// Ensures an unpacked read-only rootfs snapshot exists under `<root>/rootfs-cache/<hex>/` for instant container starts.
+pub fn Store.ensure_rootfs_cache(s: Store, manifest_digest: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let d = vessel.oci.Digest.parse(manifest_digest) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("invalid manifest digest: $manifest_digest"),
+    }
+    let cache_dir = std.path.join(rootfs_cache_dir(s), d.hex)
+    let ready_marker = std.path.join(cache_dir, ".vessel-rootfs-ready")
+    let is_ready = (try std.sys.Fs.exists(ready_marker)).ok() == .Some(true)
+    if is_ready {
+        return std.path.join(cache_dir, "rootfs")
+    }
+    let rootfs = std.path.join(cache_dir, "rootfs")
+    let _ = s.unpack_image(manifest_digest, rootfs)?
+    let fd = std.sys.Fs.open(ready_marker, .Truncate) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed writing rootfs-cache marker"),
+    }
+    let wr = try std.sys.Fs.write_all(fd, std.bytes.of_str("ok"))
+    std.sys.Fs.close_quiet(move fd)
+    if wr.is_err() {
+        fail StoreError.Io("failed persisting rootfs-cache marker")
+    }
+    rootfs
+}
+
+priv fn dir_tree_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    let total: u64 = 0
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if (try std.sys.Fs.lstat(p)).ok() is .Some(st) {
+            if st.kind is .Dir {
+                total += dir_tree_bytes(p)
+            } else {
+                total += st.len
+            }
+        }
+    }
+    total
+}
+
+/// Computes local CAS, build cache, and unpacked rootfs-cache disk usage (`vessel du`).
+pub fn Store.disk_usage(s: Store) -> DiskUsageReport needs { std.sys.Fs } fails { StoreError } {
+    let refs = load_refs(s)?
+    let bdir = blobs_dir(s)
+    let bfiles = (try std.sys.Fs.list(bdir)).ok() ?? []
+    let bcount: u64 = 0
+    let bbytes: u64 = 0
+    for f in bfiles {
+        let full = std.path.join(bdir, f.name)
+        if (try std.sys.Fs.lstat(full)).ok() is .Some(st) {
+            bcount += 1
+            bbytes += st.len
+        }
+    }
+    let cbytes: u64 = match (try std.sys.Fs.lstat(cache_path(s))).ok() {
+        .Some(st) => st.len,
+        .None => 0,
+    }
+    let rdir = rootfs_cache_dir(s)
+    let rdirs = (try std.sys.Fs.list(rdir)).ok() ?? []
+    let rbytes: u64 = dir_tree_bytes(rdir)
+    DiskUsageReport {
+        tags_count: refs.tags.len(),
+        blobs_count: bcount,
+        blobs_bytes: bbytes,
+        cache_bytes: cbytes,
+        rootfs_cache_count: rdirs.len(),
+        rootfs_cache_bytes: rbytes,
+    }
+}
+
+/// Exports `tag_or_digest` into a portable OCI Image Layout tarball (`vessel save`).
+pub fn Store.save_oci_tar(s: Store, tag_or_digest: str, dest_path: str) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let (m_digest, manifest) = s.get_manifest(tag_or_digest)?
+    let entries: Vec<TarEntry> = []
+    entries.push(TarEntry.file("oci-layout", 0o644, std.bytes.of_str(r#"{"imageLayoutVersion":"1.0.0"}"#)))
+
+    let m_raw = s.get_blob(m_digest)?
+    let md = vessel.oci.Digest.parse(m_digest) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("invalid manifest digest"),
+    }
+    let idx = vessel.oci.ImageIndex {
+        manifests: [vessel.oci.Descriptor {
+            media_type: manifest.media_type.clone(),
+            digest: m_digest.clone(),
+            size: m_raw.len(),
+        }],
+    }
+    entries.push(TarEntry.file("index.json", 0o644, std.bytes.of_str(idx.encode_json())))
+    entries.push(TarEntry.file("blobs/sha256/${md.hex}", 0o644, move m_raw))
+
+    let cfg_raw = s.get_blob(manifest.config.digest)?
+    let cd = vessel.oci.Digest.parse(manifest.config.digest) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("invalid config digest"),
+    }
+    entries.push(TarEntry.file("blobs/sha256/${cd.hex}", 0o644, move cfg_raw))
+
+    for layer in manifest.layers {
+        let l_raw = s.get_blob(layer.digest)?
+        let ld = vessel.oci.Digest.parse(layer.digest) catch {
+            std.Malformed { .. } => fail StoreError.Malformed("invalid layer digest"),
+        }
+        entries.push(TarEntry.file("blobs/sha256/${ld.hex}", 0o644, move l_raw))
+    }
+
+    let archive = encode_tar(entries)
+    let total = archive.len()
+    let fd = std.sys.Fs.open(dest_path, .Truncate) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed creating OCI tar: $dest_path"),
+    }
+    let wr = try std.sys.Fs.write_all(fd, archive)
+    std.sys.Fs.close_quiet(move fd)
+    if wr.is_err() {
+        fail StoreError.Io("failed writing OCI tar: $dest_path")
+    }
+    total
+}
+
+/// Imports an OCI Image Layout tarball into `s` and binds it to `tag` (`vessel load`).
+pub fn Store.load_oci_tar(s: Store, src_path: str, tag: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let raw = std.sys.Fs.read(src_path) catch {
+        std.sys.IoError { .. } => fail StoreError.Io("failed reading OCI tar: $src_path"),
+    }
+    let spans = scan_tar_spans(raw) catch {
+        std.Malformed { .. } => fail StoreError.Malformed("invalid OCI tar archive: $src_path"),
+    }
+    let index_json = ""
+    for sp in spans {
+        if sp.kind != .File { continue }
+        let payload = raw[sp.data_start..sp.data_end]
+        if sp.path == "index.json" {
+            index_json = std.text.from_utf8_slice(payload) catch {
+                std.Malformed { .. } => fail StoreError.Malformed("index.json is not UTF-8"),
+            }
+        } else if sp.path.starts_with("blobs/sha256/") {
+            let hex = sp.path[13..sp.path.len()]
+            let expected = "sha256:${hex}"
+            let _ = s.put_blob_verified(expected, payload)?
+        }
+    }
+    if index_json.is_empty() {
+        fail StoreError.Malformed("OCI archive missing index.json")
+    }
+    let idx = vessel.oci.ImageIndex.decode_json(index_json) catch {
+        std.json.Bad { .. } => fail StoreError.Malformed("invalid index.json in OCI archive"),
+    }
+    if idx.manifests.is_empty() {
+        fail StoreError.Malformed("OCI archive index.json has no manifests")
+    }
+    let m_digest = idx.manifests[0].digest.clone()
+    if !tag.is_empty() {
+        s.bind_tag(tag, m_digest)?
+    }
+    m_digest
+}
+
+/// Runs mark-and-sweep garbage collection, deleting any blob or cached rootfs not reachable from a live tag.
 pub fn Store.gc(s: Store) -> GcReport needs { std.sys.Fs } fails { StoreError } {
     let live: Set<str> = Set.new()
+    let live_manifests: Set<str> = Set.new()
     let refs = load_refs(s)?
 
     for k in refs.tags.keys_view() {
         if refs.tags.lookup(k) is .Some(m_digest) {
             if (try vessel.oci.Digest.parse(m_digest)).ok() is .Some(md) {
                 live.insert(md.hex.clone())
+                live_manifests.insert(md.hex.clone())
                 if (try s.get_manifest(m_digest)).ok() is .Some((_, manifest)) {
                     if (try vessel.oci.Digest.parse(manifest.config.digest)).ok() is .Some(cd) {
                         live.insert(cd.hex)
@@ -359,8 +557,8 @@ pub fn Store.gc(s: Store) -> GcReport needs { std.sys.Fs } fails { StoreError } 
             kept += 1
         } else {
             let full = std.path.join(bdir, f.name)
-            let sz: u64 = match (try std.sys.Fs.read(full)).ok() {
-                .Some(b) => b.len(),
+            let sz: u64 = match (try std.sys.Fs.lstat(full)).ok() {
+                .Some(st) => st.len,
                 .None => 0,
             }
             std.sys.Fs.remove(full) catch {
@@ -368,6 +566,19 @@ pub fn Store.gc(s: Store) -> GcReport needs { std.sys.Fs } fails { StoreError } 
             }
             removed += 1
             reclaimed += sz
+        }
+    }
+
+    // Also prune stale unpacked rootfs-cache snapshots for deleted manifests.
+    let rdir = rootfs_cache_dir(s)
+    let rcached = (try std.sys.Fs.list(rdir)).ok() ?? []
+    for rc in rcached {
+        if !live_manifests.contains(rc.name) {
+            let full = std.path.join(rdir, rc.name)
+            reclaimed += dir_tree_bytes(full)
+            std.sys.Fs.remove_tree(full) catch {
+                std.sys.IoError { .. } => fail StoreError.Io("failed removing stale rootfs-cache: $full"),
+            }
         }
     }
     GcReport { blobs_kept: kept, blobs_removed: removed, bytes_reclaimed: reclaimed }
