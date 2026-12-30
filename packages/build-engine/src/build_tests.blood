@@ -176,3 +176,63 @@ COPY tsconfig*.json ./
         assert std.sys.Fs.exists("/mc-out/home/tsconfig.base.json")?
     }
 }
+
+test "Dockerfile FROM --platform, multi-pair ENV/LABEL, --build-arg, --chmod, ADD tar extraction, VOLUME, HEALTHCHECK, and SHELL" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/adv/src")?
+        std.sys.write_text("/adv/src/run.sh", "#!/bin/sh\necho adv\n")?
+
+        // Create a local tar archive to test ADD auto-extraction
+        let bundle_tar = vessel.store.encode_tar([
+            vessel.store.TarEntry.file("nested/info.txt", 0o644, std.bytes.of_str("from-tar")),
+        ])
+        std.sys.Fs.write_atomic("/adv/bundle.tar", bundle_tar)?
+
+        let df = """
+FROM --platform=linux/arm64 scratch AS app
+ARG VER=0.0
+ARG PORT=8080
+ARG PORT_TLS=8443
+SHELL ["/bin/sh", "-c"]
+ENV APP_VER=$$VER LISTEN=$$PORT TLS=$$PORT_TLS
+LABEL org.vessel.role=api org.vessel.tier=edge
+VOLUME ["/data", "/cache"]
+HEALTHCHECK CMD true
+COPY --chmod=755 src/run.sh /bin/run.sh
+ADD bundle.tar /opt/
+"""
+        let spec = parse_buildfile("Dockerfile", df)?
+        let store = vessel.store.Store.init("/adv-store")?
+        let bargs: Map<str, str> = Map.new()
+        bargs.insert("VER", "2.1")
+        let elbls: Map<str, str> = Map.new()
+        elbls.insert("org.vessel.cli", "yes")
+
+        let res = build_image(
+            store,
+            spec,
+            "/adv",
+            BuildOptions {
+                tag: "adv:v1",
+                extra_tags: ["adv:latest"],
+                build_args: bargs,
+                extra_labels: elbls,
+            },
+        )?
+        assert store.get_tag_digest("adv:latest")? == .Some(res.manifest_digest)
+        let (_, manifest) = store.get_manifest("adv:v1")?
+        let cfg = store.get_config(manifest)?
+        assert cfg.config.env.contains("APP_VER=2.1")
+        assert cfg.config.env.contains("LISTEN=8080")
+        assert cfg.config.env.contains("TLS=8443")
+        assert cfg.config.labels.lookup("org.vessel.role") == .Some("api")
+        assert cfg.config.labels.lookup("org.vessel.tier") == .Some("edge")
+        assert cfg.config.labels.lookup("org.vessel.cli") == .Some("yes")
+        assert cfg.config.volumes.len() == 2
+        assert cfg.config.healthcheck == "CMD true"
+
+        let _ = store.unpack_image("adv:v1", "/adv-out")?
+        assert std.sys.Fs.read_text("/adv-out/bin/run.sh")? == "#!/bin/sh\necho adv\n"
+        assert std.sys.Fs.read_text("/adv-out/opt/nested/info.txt")? == "from-tar"
+    }
+}

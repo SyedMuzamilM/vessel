@@ -1,4 +1,4 @@
-/// Stat-indexed BLAKE3 fingerprint cache for O(1)-I/O warm builds on POSIX filesystems.
+/// Stat-indexed BLAKE3 fingerprint cache for O(1)-I/O full builds (`BSTAT`) and per-step incremental rebuilds (`SSTAT`).
 namespace vessel.build
 
 /// Cached full-build metadata stored under `"BSTAT:<blake3>"` in `cache.json`.
@@ -42,8 +42,53 @@ priv fn hash_stat_tree(
         if st.kind is .Dir {
             hash_stat_tree(root, child_rel, ignore_prefix, rules, mut h, mut all_real_inodes)?
         } else if st.kind is .File {
-            let line = "${ignore_rel}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}\n"
+            let line = "F|${ignore_rel}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}|${st.mode & 0o777}\n"
             h.update(std.bytes.of_str(line))
+        } else if st.kind is .Symlink {
+            let tgt = (try std.sys.Fs.read_link(child_full)).ok() ?? ""
+            let line = "L|${ignore_rel}|${tgt}|${st.modified.ns}\n"
+            h.update(std.bytes.of_str(line))
+        }
+    }
+}
+
+priv fn hash_glob_stat_tree(
+    root: str,
+    rel: str,
+    pat: str,
+    rules: IgnoreRules,
+    mut h: std.hash.Blake3,
+    mut all_real_inodes: bool,
+) needs { std.sys.Fs } fails { BuildError } {
+    let cur = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(cur) catch {
+        std.sys.IoError { .. } => return,
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+
+    for name in names {
+        let child_rel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        if rules.is_ignored(child_rel) { continue }
+        let child_full = std.path.join(root, child_rel)
+        let st = std.sys.Fs.lstat(child_full) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if st.file_id().is_none() {
+            all_real_inodes = false
+        }
+        if st.kind is .Dir {
+            hash_glob_stat_tree(root, child_rel, pat, rules, mut h, mut all_real_inodes)?
+        } else if glob_match(pat, child_rel) {
+            if st.kind is .File {
+                let line = "F|${child_rel}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}|${st.mode & 0o777}\n"
+                h.update(std.bytes.of_str(line))
+            } else if st.kind is .Symlink {
+                let tgt = (try std.sys.Fs.read_link(child_full)).ok() ?? ""
+                let line = "L|${child_rel}|${tgt}|${st.modified.ns}\n"
+                h.update(std.bytes.of_str(line))
+            }
         }
     }
 }
@@ -63,22 +108,7 @@ priv fn hash_copy_source_stats(
         std.Malformed { .. } => return,
     }
     if clean_src.contains("*") || clean_src.contains("?") {
-        // Walk context root for glob pattern stat check
-        let entries = std.sys.Fs.list(context_dir) catch {
-            std.sys.IoError { .. } => return,
-        }
-        let names: Vec<str> = Vec.with_capacity(entries.len())
-        for e in entries { names.push(e.name.clone()) }
-        names.sort()
-        for name in names {
-            if !glob_match(clean_src, name) || rules.is_ignored(name) { continue }
-            let full = std.path.join(context_dir, name)
-            if (try std.sys.Fs.lstat(full)).ok() is .Some(st) {
-                if st.file_id().is_none() { all_real_inodes = false }
-                let line = "${name}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}\n"
-                h.update(std.bytes.of_str(line))
-            }
-        }
+        hash_glob_stat_tree(context_dir, "", clean_src, rules, mut h, mut all_real_inodes)?
         return
     }
     let full = std.path.join(context_dir, clean_src)
@@ -89,46 +119,140 @@ priv fn hash_copy_source_stats(
     if st.kind is .Dir {
         hash_stat_tree(full, "", clean_src, rules, mut h, mut all_real_inodes)?
     } else if st.kind is .File {
-        let line = "${clean_src}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}\n"
+        let line = "F|${clean_src}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}|${st.mode & 0o777}\n"
+        h.update(std.bytes.of_str(line))
+    } else if st.kind is .Symlink {
+        let tgt = (try std.sys.Fs.read_link(full)).ok() ?? ""
+        let line = "L|${clean_src}|${tgt}|${st.modified.ns}\n"
         h.update(std.bytes.of_str(line))
     }
 }
 
-/// Computes a fast `lstat`-only BLAKE3 build fingerprint covering the spec, DAG, options, and every COPY source's inode/mtime/size.
+/// Inputs identifying a single host `COPY`/`ADD` step for per-step `SSTAT` caching.
+@derive(Eq, Show)
+pub struct CopyStatInput {
+    pub parent_key: str,
+    pub step_desc: str,
+    pub context_dir: str,
+    pub src_spec: str,
+}
+
+/// Computes an O(files) `lstat`-only BLAKE3 fingerprint for a single host `COPY`/`ADD` step.
+/// Returns `None` on virtual filesystems (`MemFs`) where POSIX inodes are absent.
+pub fn compute_copy_stat_key(
+    input: CopyStatInput,
+    rules: IgnoreRules,
+) -> Option<str> needs { std.sys.Fs } fails { BuildError } {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("SSTAT:v2\n"))
+    h.update(std.bytes.of_str(input.parent_key))
+    h.update(std.bytes.of_str("\0"))
+    h.update(std.bytes.of_str(input.step_desc))
+    h.update(std.bytes.of_str("\0"))
+
+    let all_real_inodes = true
+    if (try std.sys.Fs.lstat(input.context_dir)).ok() is .Some(cst) {
+        if cst.file_id().is_none() { all_real_inodes = false }
+    } else {
+        all_real_inodes = false
+    }
+    if !all_real_inodes {
+        return .None
+    }
+    hash_copy_source_stats(input.context_dir, input.src_spec, rules, mut h, mut all_real_inodes)?
+    if !all_real_inodes {
+        return .None
+    }
+    .Some("SSTAT:${std.enc.hex_32(h.finish())}")
+}
+
+priv fn hash_sorted_map(prefix: str, m: Map<str, str>, mut h: std.hash.Blake3) {
+    let keys: Vec<str> = Vec.with_capacity(m.len())
+    for k in m.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        if m.lookup(k) is .Some(v) {
+            h.update(std.bytes.of_str("${prefix}:${k}=${v}\n"))
+        }
+    }
+}
+
+/// Computes a fast `lstat`-only BLAKE3 build fingerprint covering the spec, DAG, options, local base image digests,
+/// build args, extra labels, and every COPY/ADD source's inode/mtime/size/mode.
 /// Returns `None` on virtual filesystems (`MemFs`) where POSIX inodes are absent.
 pub fn compute_build_stat_key(
+    store: vessel.store.Store,
     spec: BuildSpec,
     plan: DagPlan,
     context_dir: str,
     rules: IgnoreRules,
     codec: vessel.oci.LayerCompression,
     squash: bool,
+    opts: BuildOptions,
 ) -> Option<str> needs { std.sys.Fs } fails { BuildError } {
+    let all_real_inodes = true
+    if (try std.sys.Fs.lstat(context_dir)).ok() is .Some(cst) {
+        if cst.file_id().is_none() { all_real_inodes = false }
+    } else {
+        all_real_inodes = false
+    }
+    if !all_real_inodes {
+        return .None
+    }
+
     let h = std.hash.Blake3.new()
-    h.update(std.bytes.of_str("BSTAT:v1:${codec}:${squash}\n"))
+    h.update(std.bytes.of_str("BSTAT:v2:${codec}:${squash}:${opts.target_stage}:${opts.platform_os}/${opts.platform_arch}\n"))
+    hash_sorted_map("BARG", opts.build_args, mut h)
+    hash_sorted_map("BLBL", opts.extra_labels, mut h)
 
     let stage_by_name: Map<str, Stage> = Map.new()
     for st in spec.stages {
         stage_by_name.insert(st.name.clone(), st.clone())
     }
 
-    let all_real_inodes = true
-    let saw_any_copy = false
-
     for st_name in plan.order {
         if stage_by_name.lookup(st_name) is .Some(st) {
-            h.update(std.bytes.of_str("STAGE:${st.name}:${st.base_image}\n"))
+            let base_digest: Option<str> = if st.base_image != "scratch" && !stage_by_name.contains(st.base_image) {
+                (try store.get_tag_digest(st.base_image)).ok() ?? .None
+            } else {
+                .None
+            }
+            let bd_str = match base_digest { .Some(d) => d, .None => "" }
+            h.update(std.bytes.of_str("STAGE:${st.name}:${st.base_image}:${bd_str}\n"))
+
+            let vars: Map<str, str> = Map.new()
+            for bk in opts.build_args.keys_view() {
+                if opts.build_args.lookup(bk) is .Some(bv) {
+                    vars.insert(bk.clone(), bv)
+                }
+            }
+
             for instr in st.instructions {
                 h.update(std.bytes.of_str("I:${instr}\n"))
-                if instr is .Copy { from_stage: .None, src, .. } {
-                    saw_any_copy = true
-                    hash_copy_source_stats(context_dir, src, rules, mut h, mut all_real_inodes)?
+                match instr {
+                    .Arg { key, default_val } => {
+                        if !vars.contains(key) {
+                            vars.insert(key.clone(), default_val.clone())
+                        }
+                    },
+                    .Env { key, value } => {
+                        vars.insert(key.clone(), expand_vars_sorted(value, vars))
+                    },
+                    .Copy { from_stage: .None, src, .. } => {
+                        let sx = expand_vars_sorted(src, vars)
+                        hash_copy_source_stats(context_dir, sx, rules, mut h, mut all_real_inodes)?
+                    },
+                    .Add { src, .. } => {
+                        let sx = expand_vars_sorted(src, vars)
+                        hash_copy_source_stats(context_dir, sx, rules, mut h, mut all_real_inodes)?
+                    },
+                    _ => {},
                 }
             }
         }
     }
 
-    if !saw_any_copy || !all_real_inodes {
+    if !all_real_inodes {
         return .None
     }
     .Some("BSTAT:${std.enc.hex_32(h.finish())}")

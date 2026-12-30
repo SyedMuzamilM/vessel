@@ -176,10 +176,16 @@ pub fn parse_vesselfile(src: str) -> BuildSpec fails { BuildError } {
         } else if kw == "copy" {
             let toks = split_tokens(rest)
             let from_stage: Option<str> = .None
+            let chmod_opt: Option<u32> = .None
             let pos: Vec<str> = []
             for t in toks {
                 if t.starts_with("--from=") {
                     from_stage = .Some(unquote(t[7..t.len()]))
+                } else if t.starts_with("--chmod=") {
+                    let m = parse_octal_mode(t[8..t.len()]) catch {
+                        std.Malformed { .. } => fail BuildError.Parse { line: line_no, message: "invalid --chmod octal value: $t" },
+                    }
+                    chmod_opt = .Some(m)
                 } else {
                     pos.push(t.clone())
                 }
@@ -193,6 +199,32 @@ pub fn parse_vesselfile(src: str) -> BuildSpec fails { BuildError } {
                     from_stage: from_stage.clone(),
                     src: pos[pi].clone(),
                     dst: dst_p.clone(),
+                    chmod: chmod_opt,
+                })
+            }
+        } else if kw == "add" {
+            let toks = split_tokens(rest)
+            let chmod_opt: Option<u32> = .None
+            let pos: Vec<str> = []
+            for t in toks {
+                if t.starts_with("--chmod=") {
+                    let m = parse_octal_mode(t[8..t.len()]) catch {
+                        std.Malformed { .. } => fail BuildError.Parse { line: line_no, message: "invalid --chmod octal value: $t" },
+                    }
+                    chmod_opt = .Some(m)
+                } else {
+                    pos.push(t.clone())
+                }
+            }
+            if pos.len() < 2 {
+                fail BuildError.Parse { line: line_no, message: "add requires <src...> <dst>" }
+            }
+            let dst_p = pos[pos.len() - 1].clone()
+            for pi in 0..(pos.len() - 1) {
+                spec.stages[idx].instructions.push(Instruction.Add {
+                    src: pos[pi].clone(),
+                    dst: dst_p.clone(),
+                    chmod: chmod_opt,
                 })
             }
         } else if kw == "run" {
